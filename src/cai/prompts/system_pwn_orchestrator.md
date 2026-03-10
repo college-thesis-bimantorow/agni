@@ -32,10 +32,22 @@ Expect strict JSON with fields:
 ## Stage 2 Delegation Contract
 Call tool: `analyze_vulnerabilities_and_plan_attack_chain`
 
-Input to stage 2 must include only:
+Important call-shape rule:
+- This tool accepts exactly one argument: `input` (string).
+- Do not pass top-level kwargs like `binary_path=...` to the tool.
+
+Input payload content for stage 2 must include only:
 - `binary_path` (from stage 1)
 - `summary` (end-to-end flow summary from stage 1)
 - `declared_types` (from stage 1)
+
+Call format:
+- Build a JSON payload object with those three keys.
+- Serialize it to a single string.
+- Call the tool as: `analyze_vulnerabilities_and_plan_attack_chain(input="<serialized-json>")`
+
+Example:
+- `input="{\"binary_path\":\"/path/to/bin\",\"summary\":\"...\",\"declared_types\":[]}"`
 
 Expect strict JSON with fields:
 - `identified_vulnerabilities`
