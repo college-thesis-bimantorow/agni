@@ -8,6 +8,9 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from cai.agents.readability_improver_agent import readability_improver_tool
+from cai.agents.vulnerability_attack_chain_agent import (
+    vulnerability_attack_chain_tool,
+)
 from cai.sdk.agents import Agent, OpenAIChatCompletionsModel
 from cai.util import create_system_prompt_renderer, load_prompt_template
 
@@ -27,14 +30,15 @@ orchestrator_prompt = load_prompt_template("prompts/system_pwn_orchestrator.md")
 pwn_orchestrator_agent = Agent(
     name="Pwn Orchestrator Agent",
     description=(
-        "Pipeline orchestrator for pwn workflows. It delegates readability work to the "
-        "readability improver subagent as a tool and keeps orchestration control."
+        "Pipeline orchestrator for pwn workflows. It runs readability improvement first, "
+        "then vulnerability analysis and attack-chain planning via specialized subagent tools."
     ),
     instructions=create_system_prompt_renderer(orchestrator_prompt),
     tools=[
         generic_linux_command,
         execute_code,
-        readability_improver_tool
+        readability_improver_tool,
+        vulnerability_attack_chain_tool,
     ],
     model=OpenAIChatCompletionsModel(
         model=model_name,
