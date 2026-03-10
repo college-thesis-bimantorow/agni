@@ -173,3 +173,5 @@ data/
 
 # ignore dev files
 cai-*
+
+DEV_NOTES.md
