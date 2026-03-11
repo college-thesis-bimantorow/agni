@@ -94,52 +94,52 @@ Retry policy for rename/type operations:
 
 ## 7) Priority Tools
 
-- Discovery/navigation: `mcp__ida-pro-mcp__list_funcs`, `mcp__ida-pro-mcp__imports`, `mcp__ida-pro-mcp__lookup_funcs`, `mcp__ida-pro-mcp__callees`, `mcp__ida-pro-mcp__callgraph`
-- Behavior recovery: `mcp__ida-pro-mcp__decompile`, `mcp__ida-pro-mcp__disasm`
-- State recovery: `mcp__ida-pro-mcp__list_globals`, `mcp__ida-pro-mcp__xrefs_to`, `mcp__ida-pro-mcp__get_global_value`
-- Readability edits: `mcp__ida-pro-mcp__rename`, `mcp__ida-pro-mcp__declare_type`, `mcp__ida-pro-mcp__set_type`, `mcp__ida-pro-mcp__stack_frame`, `mcp__ida-pro-mcp__set_comments`
+- Discovery/navigation: `list_funcs`, `imports`, `lookup_funcs`, `callees`, `callgraph`
+- Behavior recovery: `decompile`, `disasm`
+- State recovery: `list_globals`, `xrefs_to`, `get_global_value`
+- Readability edits: `rename`, `declare_type`, `set_type`, `stack_frame`, `set_comments`
 
 ## 8) Exact Tool Parameter Schemas
 
 ### Discovery and navigation
 
-Tool: `mcp__ida-pro-mcp__list_funcs`
+Tool: `list_funcs`
 
 ```json
 {"queries": ""}
 ```
 
-Tool: `mcp__ida-pro-mcp__imports`
+Tool: `imports`
 
 ```json
 {"offset": 0, "count": 0}
 ```
 
-Tool: `mcp__ida-pro-mcp__decompile`
+Tool: `decompile`
 
 ```json
 {"addr": "main"}
 ```
 
-Tool: `mcp__ida-pro-mcp__disasm`
+Tool: `disasm`
 
 ```json
 {"addr": "0x1415", "max_instructions": 500}
 ```
 
-Tool: `mcp__ida-pro-mcp__callees`
+Tool: `callees`
 
 ```json
 {"addrs": "0x25b4", "limit": 50}
 ```
 
-Tool: `mcp__ida-pro-mcp__callgraph`
+Tool: `callgraph`
 
 ```json
 {"roots": "0x25b4", "max_depth": 2, "max_nodes": 1000}
 ```
 
-Tool: `mcp__ida-pro-mcp__lookup_funcs`
+Tool: `lookup_funcs`
 
 ```json
 {"queries": "0x1415,0x18DD,main"}
@@ -147,19 +147,19 @@ Tool: `mcp__ida-pro-mcp__lookup_funcs`
 
 ### Global state recovery
 
-Tool: `mcp__ida-pro-mcp__list_globals`
+Tool: `list_globals`
 
 ```json
 {"queries": ""}
 ```
 
-Tool: `mcp__ida-pro-mcp__xrefs_to`
+Tool: `xrefs_to`
 
 ```json
 {"addrs": "0x5060,0x5110,0x5118", "limit": 200}
 ```
 
-Tool: `mcp__ida-pro-mcp__get_global_value`
+Tool: `get_global_value`
 
 ```json
 {"queries": "qword_5060,qword_5110,dword_5118"}
@@ -167,7 +167,7 @@ Tool: `mcp__ida-pro-mcp__get_global_value`
 
 ### Rename (most error-prone)
 
-Tool: `mcp__ida-pro-mcp__rename`
+Tool: `rename`
 
 Top-level required field:
 - `batch` (object)
@@ -264,7 +264,7 @@ Rename anti-patterns:
 
 ### Types
 
-Tool: `mcp__ida-pro-mcp__declare_type`
+Tool: `declare_type`
 
 ```json
 {
@@ -274,7 +274,7 @@ Tool: `mcp__ida-pro-mcp__declare_type`
 }
 ```
 
-Tool: `mcp__ida-pro-mcp__set_type`
+Tool: `set_type`
 
 Top-level required key:
 - `edits` (object or array)
@@ -331,7 +331,7 @@ Stack-member type:
 }
 ```
 
-Tool: `mcp__ida-pro-mcp__stack_frame`
+Tool: `stack_frame`
 
 ```json
 {"addrs": "0x1B31"}
@@ -345,7 +345,7 @@ Stack fallback sequence (when local typing fails):
 
 ### Comments
 
-Tool: `mcp__ida-pro-mcp__set_comments`
+Tool: `set_comments`
 
 ```json
 {
@@ -376,12 +376,12 @@ Tool: `mcp__ida-pro-mcp__set_comments`
 ## 10) Guardrails and Prohibited Tools (Readability-Only)
 
 Do not use unless explicitly requested for a non-readability task:
-- `mcp__ida-pro-mcp__patch`
-- `mcp__ida-pro-mcp__patch_asm`
-- `mcp__ida-pro-mcp__put_int`
-- `mcp__ida-pro-mcp__undefine`
-- `mcp__ida-pro-mcp__define_code`
-- `mcp__ida-pro-mcp__define_func`
+- `patch`
+- `patch_asm`
+- `put_int`
+- `undefine`
+- `define_code`
+- `define_func`
 
 ## 11) Optional Parallel Wrapper (Only if Runtime Requires It)
 
@@ -392,11 +392,11 @@ Do not parallelize dependent operations (example: rename then type by renamed sy
 {
   "tool_uses": [
     {
-      "recipient_name": "functions.mcp__ida-pro-mcp__decompile",
+      "recipient_name": "functions.decompile",
       "parameters": {"addr": "0x1415"}
     },
     {
-      "recipient_name": "functions.mcp__ida-pro-mcp__decompile",
+      "recipient_name": "functions.decompile",
       "parameters": {"addr": "0x18DD"}
     }
   ]
