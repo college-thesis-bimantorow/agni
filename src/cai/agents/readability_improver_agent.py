@@ -147,7 +147,7 @@ readability_improver_prompt = load_prompt_template(
 
 
 readability_improver_agent = Agent(
-    name="ReadabilityImproverAgent",
+    name="Readability Improver Agent",
     description=(
         "Specialized reverse-engineering subagent that only improves pseudocode readability "
         "in IDA and returns a strict 10-field report."
