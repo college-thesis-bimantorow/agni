@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -13,16 +14,18 @@ from openai import AsyncOpenAI
 from cai.agents.pwn_re_artifacts import export_re_artifacts
 from cai.agents.readability_improver_agent import (
     ReadabilityImprovementReport,
-    readability_improver_tool,
+    extract_readability_report_for_tool,
+    readability_improver_agent,
 )
 from cai.agents.vulnerability_attack_chain_agent import (
     vulnerability_attack_chain_tool,
 )
 from cai.sdk.agents import (
     Agent,
-    FunctionToolResult,
     OpenAIChatCompletionsModel,
-    ToolsToFinalOutputResult,
+    RunContextWrapper,
+    Runner,
+    function_tool,
 )
 from cai.util import create_system_prompt_renderer, load_prompt_template
 
@@ -33,85 +36,63 @@ logger = logging.getLogger(__name__)
 orchestrator_prompt = load_prompt_template("prompts/system_pwn_orchestrator.md")
 
 
-def _format_stage1_only_output(report: ReadabilityImprovementReport) -> str:
-    return (
-        f"Stage 1 returned status `{report.status}`. Artifact export and stage 2 were not run.\n\n"
-        "How would you like to proceed?\n\n"
-        "Stage-1 structured JSON report:\n"
-        f"{report.model_dump_json()}"
-    )
-
-
-def _format_stage1_handoff_output(
-    report: ReadabilityImprovementReport, manifest_path: Path
+def _build_stage1_wrapper_output(
+    report: ReadabilityImprovementReport,
+    *,
+    artifact_status: str,
+    manifest_path: Path | None = None,
+    reason: str | None = None,
+    error: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "stage1_result": report.model_dump(),
-        "manifest_path": str(manifest_path),
+        "artifact_export": {
+            "status": artifact_status,
+            "manifest_path": str(manifest_path) if manifest_path else None,
+            "reason": reason,
+            "error": error,
+        },
     }
     return json.dumps(payload)
 
 
-def _update_tool_result_output(tool_result: FunctionToolResult, output: str) -> None:
-    tool_result.output = output
-    tool_result.run_item.output = output
-    tool_result.run_item.raw_item["output"] = output
-
-
-async def _pwn_orchestrator_tool_use_behavior(
-    context_wrapper, tool_results: list[FunctionToolResult]
-) -> ToolsToFinalOutputResult:
-    if not tool_results:
-        return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
-
-    stage1_tool_result = next(
-        (
-            tool_result
-            for tool_result in tool_results
-            if tool_result.tool.name == readability_improver_tool.name
-        ),
-        None,
+@function_tool(name_override="run_readability_stage")
+async def run_readability_stage(
+    context: RunContextWrapper[Any], input: str
+) -> str:
+    """Run stage 1, validate its schema, and export RE artifacts on success."""
+    run_result = await Runner.run(
+        starting_agent=readability_improver_agent,
+        input=input,
+        context=context.context,
     )
-    if stage1_tool_result is None:
-        return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
 
-    stage1_output = str(stage1_tool_result.output)
-    try:
-        report = ReadabilityImprovementReport.model_validate_json(stage1_output)
-    except Exception as exc:  # pragma: no cover - defensive fallback
-        return ToolsToFinalOutputResult(
-            is_final_output=True,
-            final_output=(
-                "Stage 1 returned invalid structured output. The pipeline stopped before "
-                f"artifact export.\n\nRaw stage-1 tool output:\n{stage1_output}\n\nError: {exc}"
-            ),
-        )
+    stage1_json = await extract_readability_report_for_tool(run_result)
+    report = ReadabilityImprovementReport.model_validate_json(stage1_json)
 
     if report.status != "success":
-        return ToolsToFinalOutputResult(
-            is_final_output=True,
-            final_output=_format_stage1_only_output(report),
+        return _build_stage1_wrapper_output(
+            report,
+            artifact_status="not_exported",
+            reason=f"stage1_status={report.status}",
         )
 
     try:
         manifest_path = await export_re_artifacts(report)
         (Path.cwd() / "pwn-agent" / "vuln-analysis").mkdir(parents=True, exist_ok=True)
-        _update_tool_result_output(
-            stage1_tool_result,
-            _format_stage1_handoff_output(report, manifest_path),
-        )
     except Exception as exc:  # pragma: no cover - defensive fallback
-        logger.exception("Pwn orchestrator failed during post-stage-1 pipeline execution.")
-        return ToolsToFinalOutputResult(
-            is_final_output=True,
-            final_output=(
-                "Stage 1 succeeded, but the deterministic export or stage-2 execution failed.\n\n"
-                f"Stage-1 structured JSON report:\n{report.model_dump_json()}\n\n"
-                f"Error: {exc}"
-            ),
+        logger.exception("Stage-1 wrapper failed during deterministic export.")
+        return _build_stage1_wrapper_output(
+            report,
+            artifact_status="failed",
+            error=str(exc),
         )
 
-    return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
+    return _build_stage1_wrapper_output(
+        report,
+        artifact_status="success",
+        manifest_path=manifest_path,
+    )
 
 
 pwn_orchestrator_agent = Agent(
@@ -122,10 +103,9 @@ pwn_orchestrator_agent = Agent(
     ),
     instructions=create_system_prompt_renderer(orchestrator_prompt),
     tools=[
-        readability_improver_tool,
+        run_readability_stage,
         vulnerability_attack_chain_tool,
     ],
-    tool_use_behavior=_pwn_orchestrator_tool_use_behavior,
     model=OpenAIChatCompletionsModel(
         model=model_name,
         openai_client=AsyncOpenAI(),
