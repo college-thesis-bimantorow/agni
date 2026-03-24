@@ -47,7 +47,7 @@ Stage-1 tool output will be a JSON object with:
 - `error`
 
 ## Stage 2 Delegation Contract
-Call tool: `analyze_vulnerabilities_and_plan_attack_chain`
+Call tool: `run_vulnerability_analysis_stage`
 
 Important call-shape rule:
 - This tool accepts exactly one argument: `input` (string).
@@ -59,12 +59,21 @@ Input payload content for stage 2 must include only:
 Call format:
 - Build a JSON payload object with that one key.
 - Serialize it to a single string.
-- Call the tool as: `analyze_vulnerabilities_and_plan_attack_chain(input="<serialized-json>")`
+- Call the tool as: `run_vulnerability_analysis_stage(input="<serialized-json>")`
 
 Example:
 - `input="{\"manifest_path\":\"/abs/path/to/pwn-agent/re/re_manifest.json\"}"`
 
-The stage-2 agent will read the RE artifacts directly from disk and continue from there.
+The stage-2 workflow tool will run the real vulnerability-analysis agent, validate its structured output, and write `./pwn-agent/vuln-analysis/vulnerability_report.json`.
+
+Stage-2 tool output will be a JSON object with:
+- `stage2_result`
+- `artifact_export`
+
+`artifact_export` contains:
+- `status`
+- `report_path`
+- `error`
 
 ## Execution Policy (Mandatory)
 1. Always run stage 1 first.
@@ -73,12 +82,14 @@ The stage-2 agent will read the RE artifacts directly from disk and continue fro
 4. If `stage1_result.status` is `success`, `artifact_export.status` must be `success` and `artifact_export.manifest_path` must be present before stage 2 is called.
 5. Do not wait for additional user confirmation between successful stage 1 and stage 2.
 6. After receiving a successful stage-1 wrapper result, you must immediately call the stage-2 tool with `artifact_export.manifest_path`.
-7. Do not invent or guess the `manifest_path`. Use the one returned by the stage-1 wrapper.
+7. If the stage-2 wrapper returns `artifact_export.status == failed`, clearly report the failure.
+8. Do not invent or guess the `manifest_path`. Use the one returned by the stage-1 wrapper.
 
 ## Final Response Format
 After stage 2 succeeds, present:
 - concise human-readable summary of both stages
 - RE manifest path
+- vulnerability report path
 - stage-1 structured JSON report
 - stage-2 structured JSON report
 
