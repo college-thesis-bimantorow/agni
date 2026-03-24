@@ -11,6 +11,7 @@ from typing import Any, TYPE_CHECKING
 from cai.agents.pwn_ida import call_ida_tool_json, create_ida_mcp_server
 
 if TYPE_CHECKING:
+    from cai.agents.readability_improver_agent import AnalysisEntrypoint
     from cai.sdk.agents.mcp import MCPServer
     from cai.agents.readability_improver_agent import ReadabilityImprovementReport
 
@@ -189,7 +190,7 @@ def build_callgraph_payload(
 def build_manifest_payload(
     *,
     report: "ReadabilityImprovementReport",
-    entrypoint_addr: str,
+    resolved_entrypoint: dict[str, str],
     total_functions_seen: int,
     included_internal_functions: int,
     reachable_from_main: int,
@@ -206,10 +207,7 @@ def build_manifest_payload(
 
     return {
         "binary_path": report.binary_path,
-        "entrypoint": {
-            "name": report.entrypoint,
-            "addr": entrypoint_addr,
-        },
+        "entrypoint": resolved_entrypoint,
         "stage1_result": {
             "summary": report.summary,
             "changes": report.changes,
@@ -262,14 +260,55 @@ async def _load_export_details(
     return details
 
 
-def _resolve_entrypoint_addr(
-    entrypoint_name: str, included_functions: dict[str, dict[str, Any]]
-) -> str:
-    for addr, function_data in included_functions.items():
-        if function_data["name"] == entrypoint_name:
-            return addr
+def _resolve_analysis_entrypoint(
+    entrypoint: "AnalysisEntrypoint",
+    included_functions: dict[str, dict[str, Any]],
+    excluded_functions: list[dict[str, str]],
+) -> dict[str, str]:
+    reported_addr = entrypoint.addr.strip().lower()
+    reported_name = entrypoint.name.strip()
+
+    included_match = included_functions.get(reported_addr)
+    if included_match:
+        actual_name = str(included_match["name"])
+        if reported_name and reported_name != actual_name:
+            raise RuntimeError(
+                "Reported analysis entrypoint is inconsistent with IDA state: "
+                f"addr {reported_addr} resolves to '{actual_name}', but stage 1 reported "
+                f"name '{reported_name}'."
+            )
+        return {"name": actual_name, "addr": reported_addr}
+
+    excluded_by_addr = next(
+        (item for item in excluded_functions if item["addr"].lower() == reported_addr),
+        None,
+    )
+    if excluded_by_addr:
+        raise RuntimeError(
+            "Reported analysis entrypoint was excluded from the filtered internal function set: "
+            f"{reported_addr} ('{excluded_by_addr['name']}') classified as "
+            f"{excluded_by_addr['classification']}. Stage 1 should report the primary "
+            "user-defined analysis root, usually 'main', not a raw process entry like '_start'."
+        )
+
+    included_by_name = next(
+        (
+            {"name": str(function_data["name"]), "addr": addr}
+            for addr, function_data in included_functions.items()
+            if str(function_data["name"]) == reported_name
+        ),
+        None,
+    )
+    if included_by_name:
+        raise RuntimeError(
+            "Reported analysis entrypoint address does not match the filtered internal function "
+            f"set: stage 1 reported '{reported_name}' at {reported_addr}, but IDA resolved "
+            f"'{reported_name}' to {included_by_name['addr']}."
+        )
+
     raise RuntimeError(
-        f"Entrypoint '{entrypoint_name}' was not found in the filtered internal function set."
+        "Reported analysis entrypoint was not found in the filtered internal function set: "
+        f"name='{reported_name}', addr='{reported_addr}'."
     )
 
 
@@ -326,11 +365,15 @@ async def export_re_artifacts(
                 }
             )
 
-        entrypoint_addr = _resolve_entrypoint_addr(report.entrypoint, included_functions)
+        resolved_entrypoint = _resolve_analysis_entrypoint(
+            report.entrypoint,
+            included_functions,
+            excluded_functions,
+        )
         export_details = await _load_export_details(server, included_functions)
         callgraph_payload = build_callgraph_payload(
-            entrypoint_name=report.entrypoint,
-            entrypoint_addr=entrypoint_addr,
+            entrypoint_name=resolved_entrypoint["name"],
+            entrypoint_addr=resolved_entrypoint["addr"],
             included_functions=included_functions,
             export_details=export_details,
             raw_edges=function_graph["edges"],
@@ -340,7 +383,7 @@ async def export_re_artifacts(
         )
         manifest_payload = build_manifest_payload(
             report=report,
-            entrypoint_addr=entrypoint_addr,
+            resolved_entrypoint=resolved_entrypoint,
             total_functions_seen=len(all_functions),
             included_internal_functions=len(included_functions),
             reachable_from_main=reachable_from_main,

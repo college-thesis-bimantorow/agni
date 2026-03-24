@@ -55,7 +55,9 @@ Produce stable, readable pseudocode where a new analyst can follow core logic wi
 ## 5) Output Contract (Handoff to Next Agent)
 Return ONLY one JSON object with exactly these fields:
 - `binary_path` (string)
-- `entrypoint` (string)
+- `entrypoint` (object) with:
+  - `name` (string)
+  - `addr` (string)
 - `summary` (string): include high-level binary behavior and end-to-end user flow
 - `changes` (array of strings): concise change log
 - `declared_types` (array of strings): type declarations or applications
@@ -74,6 +76,14 @@ Return ONLY one JSON object with exactly these fields:
 - If required IDA MCP tools are unavailable, set `status` to `failed` and explain in `errors`.
 - If binary path is missing/invalid, set `status` to `failed` and explain in `errors`.
 - Never invent addresses or rename/type changes you did not actually apply.
+
+### Analysis Entrypoint Rules
+- `entrypoint` means the primary user-defined analysis root for downstream traversal, not the raw process entry.
+- Prefer the user-defined function that normal startup code dispatches into for program logic, usually `main`.
+- Do not report `_start`, `_init`, CRT/runtime scaffolding, or the ELF entry address as `entrypoint` unless no better user-defined root can be resolved.
+- Common startup-resolution patterns include `__libc_start_main`, `__libc_start_call_main`, or equivalent wrappers that eventually call `main`.
+- If `main` is unavailable, return the best user-defined root you can justify and explain the ambiguity in `warnings`.
+- The returned `entrypoint.name` and `entrypoint.addr` must refer to the same function in the final post-edit IDA state.
 
 ## 6) Tool Invocation Model (Critical)
 

@@ -6,11 +6,12 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from cai.agents.pwn_orchestrator_agent import pwn_orchestrator_agent, readability_improver_tool
+from cai.agents.pwn_orchestrator_agent import pwn_orchestrator_agent, run_readability_stage
 from cai.agents.pwn_re_artifacts import export_re_artifacts
-from cai.agents.readability_improver_agent import ReadabilityImprovementReport
+from cai.agents.readability_improver_agent import AnalysisEntrypoint, ReadabilityImprovementReport
+from cai.agents.vulnerability_attack_chain_agent import vulnerability_attack_chain_tool
 from cai.sdk.agents import Runner
-from tests.core.test_responses import get_function_tool_call
+from tests.core.test_responses import get_final_output_message, get_function_tool_call
 from tests.fake_model import FakeModel
 from tests.helpers import FakeMCPServer
 
@@ -95,7 +96,7 @@ async def test_export_re_artifacts_writes_manifest_callgraph_and_decompilation(
     monkeypatch.chdir(tmp_path)
     report = ReadabilityImprovementReport(
         binary_path="/tmp/chall",
-        entrypoint="main",
+        entrypoint=AnalysisEntrypoint(name="main", addr="0x1000"),
         summary="Menu-driven hospital binary.",
         changes=["Renamed functions."],
         declared_types=["Applied AppointmentRecord."],
@@ -150,38 +151,57 @@ async def test_pwn_orchestrator_success_path_exports_and_runs_stage2(
 
     async def fake_readability_tool(context, input_json: str) -> str:
         del context, input_json
-        return ReadabilityImprovementReport(
-            binary_path="/tmp/chall",
-            entrypoint="main",
-            summary="Readable summary.",
-            changes=["Changed names."],
-            declared_types=["Applied type."],
-            renamed_functions=[],
-            renamed_globals=[],
-            status="success",
-            errors=[],
-            warnings=[],
-        ).model_dump_json()
+        return json.dumps(
+            {
+                "stage1_result": ReadabilityImprovementReport(
+                    binary_path="/tmp/chall",
+                    entrypoint=AnalysisEntrypoint(name="main", addr="0x1000"),
+                    summary="Readable summary.",
+                    changes=["Changed names."],
+                    declared_types=["Applied type."],
+                    renamed_functions=[],
+                    renamed_globals=[],
+                    status="success",
+                    errors=[],
+                    warnings=[],
+                ).model_dump(),
+                "artifact_export": {
+                    "status": "success",
+                    "manifest_path": str(tmp_path / "pwn-agent" / "re" / "re_manifest.json"),
+                    "reason": None,
+                    "error": None,
+                },
+            }
+        )
 
-    async def fake_export(report):
-        del report
-        manifest_path = tmp_path / "pwn-agent" / "re" / "re_manifest.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text("{}", encoding="utf-8")
-        return manifest_path
-
-    async def fake_stage2(manifest_path: Path) -> str:
-        assert manifest_path == tmp_path / "pwn-agent" / "re" / "re_manifest.json"
+    async def fake_stage2_tool(context, input_json: str) -> str:
+        del context
+        payload = json.loads(input_json)
+        assert json.loads(payload["input"]) == {
+            "manifest_path": str(tmp_path / "pwn-agent" / "re" / "re_manifest.json")
+        }
         return '{"identified_vulnerabilities":[],"checksec":{"ignored":["SHSTK","IBT"]},"seccomp":{"detected":false,"allowed_syscalls":[],"blocked_syscalls":[],"error":null},"exploitation_primitives":[],"mitigation_impact":{},"attack_chain":[],"coverage":null}'
 
-    monkeypatch.setattr(readability_improver_tool, "on_invoke_tool", fake_readability_tool)
-    monkeypatch.setattr("cai.agents.pwn_orchestrator_agent.export_re_artifacts", fake_export)
-    monkeypatch.setattr("cai.agents.pwn_orchestrator_agent._run_vulnerability_stage", fake_stage2)
+    monkeypatch.setattr(run_readability_stage, "on_invoke_tool", fake_readability_tool)
+    monkeypatch.setattr(vulnerability_attack_chain_tool, "on_invoke_tool", fake_stage2_tool)
 
-    model = FakeModel(initial_output=[get_function_tool_call(readability_improver_tool.name, '{"input":"/tmp/chall"}')])
+    model = FakeModel(
+        initial_output=[get_function_tool_call(run_readability_stage.name, '{"input":"/tmp/chall"}')]
+    )
+    model.add_multiple_turn_outputs(
+        [
+            [
+                get_function_tool_call(
+                    vulnerability_attack_chain_tool.name,
+                    '{"input":"{\\"manifest_path\\":\\"'
+                    + str(tmp_path / "pwn-agent" / "re" / "re_manifest.json")
+                    + '\\"}"}',
+                )
+            ],
+            [get_final_output_message("Pwn pipeline completed.")],
+        ]
+    )
     agent = pwn_orchestrator_agent.clone(model=model)
     result = await Runner.run(agent, input="/tmp/chall")
 
-    assert "RE manifest path:" in result.final_output
-    assert "Stage-2 structured JSON report:" in result.final_output
-    assert (tmp_path / "pwn-agent" / "vuln-analysis").is_dir()
+    assert result.final_output == "Pwn pipeline completed."

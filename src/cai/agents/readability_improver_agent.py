@@ -22,11 +22,18 @@ from cai.tools.reconnaissance.exec_code import (  # pylint: disable=import-error
 )
 
 
+class AnalysisEntrypoint(BaseModel):
+    """Primary user-defined analysis root for downstream traversal."""
+
+    name: str
+    addr: str
+
+
 class ReadabilityImprovementReport(BaseModel):
     """Structured output for the readability stage."""
 
     binary_path: str
-    entrypoint: str
+    entrypoint: AnalysisEntrypoint
     summary: str
     changes: list[str] = Field(default_factory=list)
     declared_types: list[str] = Field(default_factory=list)
@@ -45,7 +52,7 @@ async def extract_readability_report_for_tool(run_result: RunResult) -> str:
     except Exception as exc:  # pragma: no cover - defensive fallback
         fallback = ReadabilityImprovementReport(
             binary_path="",
-            entrypoint="",
+            entrypoint=AnalysisEntrypoint(name="", addr=""),
             summary="Readability stage failed to produce a valid structured report.",
             status="failed",
             errors=[f"Structured output validation error: {exc}"],

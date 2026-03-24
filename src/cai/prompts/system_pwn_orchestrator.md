@@ -29,6 +29,8 @@ Stage-1 tool output will be a JSON object with:
 `stage1_result` contains the readability report with fields:
 - `binary_path`
 - `entrypoint`
+  - `name`
+  - `addr`
 - `summary`
 - `changes`
 - `declared_types`
