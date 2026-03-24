@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import shlex
-from typing import Any
 from typing import Literal
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
-from cai.sdk.agents.mcp import MCPServerSse, MCPServerStdio
 from cai.sdk.agents import Agent, OpenAIChatCompletionsModel, RunResult
+from cai.agents.pwn_ida import create_ida_mcp_server
 from cai.util import create_system_prompt_renderer, load_prompt_template
 
 from cai.tools.reconnaissance.generic_linux_command import (  # pylint: disable=import-error # noqa: E501
@@ -57,88 +54,9 @@ async def extract_readability_report_for_tool(run_result: RunResult) -> str:
         return fallback.model_dump_json()
 
 
-class _AutoConnectMCPServerSse(MCPServerSse):
-    """SSE MCP server that auto-connects on first tool listing/call."""
-
-    async def list_tools(self):
-        if not self.session:
-            await self.connect()
-        return await super().list_tools()
-
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None):
-        if not self.session:
-            await self.connect()
-        return await super().call_tool(tool_name, arguments)
-
-
-class _AutoConnectMCPServerStdio(MCPServerStdio):
-    """STDIO MCP server that auto-connects on first tool listing/call."""
-
-    async def list_tools(self):
-        if not self.session:
-            await self.connect()
-        return await super().list_tools()
-
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None):
-        if not self.session:
-            await self.connect()
-        return await super().call_tool(tool_name, arguments)
-
-
-def _create_ida_mcp_server():
-    """Create an IDA MCP server from env vars, or return None if not configured."""
-    # Priority 1: SSE configuration
-    sse_url = os.getenv("CAI_IDA_MCP_SSE_URL", "").strip()
-    if sse_url:
-        headers_json = os.getenv("CAI_IDA_MCP_SSE_HEADERS_JSON", "").strip()
-        headers = None
-        if headers_json:
-            try:
-                parsed_headers = json.loads(headers_json)
-                if isinstance(parsed_headers, dict):
-                    headers = {str(k): str(v) for k, v in parsed_headers.items()}
-                else:
-                    logger.warning(
-                        "CAI_IDA_MCP_SSE_HEADERS_JSON is not a JSON object; ignoring headers."
-                    )
-                    headers = None
-            except json.JSONDecodeError as exc:
-                logger.warning(
-                    "Invalid JSON in CAI_IDA_MCP_SSE_HEADERS_JSON; ignoring headers. Error: %s",
-                    exc,
-                )
-                headers = None
-
-        return _AutoConnectMCPServerSse(
-            name="ida-pro-mcp-auto",
-            cache_tools_list=True,
-            params={
-                "url": sse_url,
-                "headers": headers,
-            },
-        )
-
-    # Priority 2: STDIO configuration
-    stdio_command = os.getenv("CAI_IDA_MCP_STDIO_COMMAND", "").strip()
-    if stdio_command:
-        stdio_args_raw = os.getenv("CAI_IDA_MCP_STDIO_ARGS", "").strip()
-        stdio_args = shlex.split(stdio_args_raw) if stdio_args_raw else []
-
-        return _AutoConnectMCPServerStdio(
-            name="ida-pro-mcp-auto",
-            cache_tools_list=True,
-            params={
-                "command": stdio_command,
-                "args": stdio_args,
-            },
-        )
-
-    return None
-
-
 load_dotenv()
 model_name = os.getenv("CAI_MODEL", "alias1")
-ida_mcp_server = _create_ida_mcp_server()
+ida_mcp_server = create_ida_mcp_server()
 mcp_servers = [ida_mcp_server] if ida_mcp_server else []
 
 readability_improver_prompt = load_prompt_template(
@@ -175,4 +93,3 @@ readability_improver_tool = readability_improver_agent.as_tool(
     custom_output_extractor=extract_readability_report_for_tool,
 )
 logger = logging.getLogger(__name__)
-

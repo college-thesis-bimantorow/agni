@@ -1,0 +1,356 @@
+"""Deterministic RE artifact exporter for the pwn pipeline."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import deque
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
+
+from cai.agents.pwn_ida import call_ida_tool_json, create_ida_mcp_server
+
+if TYPE_CHECKING:
+    from cai.sdk.agents.mcp import MCPServer
+    from cai.agents.readability_improver_agent import ReadabilityImprovementReport
+
+PWN_AGENT_DIRNAME = "pwn-agent"
+RE_STAGE_DIRNAME = "re"
+DECOMPILATION_DIRNAME = "decompilation"
+CALLGRAPH_FILENAME = "callgraph_user_defined.json"
+MANIFEST_FILENAME = "re_manifest.json"
+PLT_SEGMENTS = {".plt", ".plt.sec", ".plt.got"}
+RUNTIME_HELPER_NAMES = {
+    ".init_proc",
+    "_init",
+    "_fini",
+    "_start",
+    "start",
+    "__do_global_dtors_aux",
+    "frame_dummy",
+    "register_tm_clones",
+    "deregister_tm_clones",
+    "__libc_csu_init",
+    "__libc_csu_fini",
+}
+
+FUNCTION_GRAPH_SCRIPT = """
+import json
+import ida_funcs
+import ida_segment
+import idautils
+import idc
+
+payload = {"functions": [], "edges": []}
+seen_edges = set()
+
+for func_ea in idautils.Functions():
+    func = ida_funcs.get_func(func_ea)
+    seg = ida_segment.getseg(func_ea)
+    payload["functions"].append(
+        {
+            "addr": hex(func_ea),
+            "name": idc.get_func_name(func_ea) or idc.get_name(func_ea),
+            "size": hex(func.end_ea - func.start_ea),
+            "segment": ida_segment.get_segm_name(seg) if seg else "",
+            "is_thunk": bool(idc.get_func_flags(func_ea) & ida_funcs.FUNC_THUNK),
+        }
+    )
+
+    for insn_ea in idautils.FuncItems(func_ea):
+        if not idc.print_insn_mnem(insn_ea).lower().startswith("call"):
+            continue
+        for target_ea in idautils.CodeRefsFrom(insn_ea, 0):
+            callee = ida_funcs.get_func(target_ea)
+            if not callee:
+                continue
+            edge = (func_ea, callee.start_ea)
+            if edge in seen_edges:
+                continue
+            seen_edges.add(edge)
+            payload["edges"].append({"from": hex(func_ea), "to": hex(callee.start_ea)})
+
+print(json.dumps(payload, sort_keys=True))
+""".strip()
+
+
+def _addr_key(addr: str) -> int:
+    return int(addr, 16)
+
+
+def _sanitize_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_") or "function"
+
+
+def classify_function(function_data: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Classify a function for inclusion or exclusion in exported RE artifacts."""
+    segment = str(function_data.get("segment", ""))
+    name = str(function_data.get("name", ""))
+
+    if segment == "extern":
+        return "external", "segment == extern"
+    if bool(function_data.get("is_thunk")):
+        return "thunk", "FUNC_THUNK"
+    if segment in PLT_SEGMENTS:
+        return "thunk", f"segment == {segment}"
+    if segment != ".text":
+        return "other", f"segment == {segment}"
+    if name in RUNTIME_HELPER_NAMES:
+        return "other", "known runtime/startup scaffolding"
+    return None, None
+
+
+def _build_direct_internal_edges(
+    raw_edges: list[dict[str, str]], included_addrs: set[str]
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    outgoing: dict[str, set[str]] = {addr: set() for addr in included_addrs}
+    incoming: dict[str, set[str]] = {addr: set() for addr in included_addrs}
+
+    for edge in raw_edges:
+        caller = edge["from"]
+        callee = edge["to"]
+        if caller not in included_addrs or callee not in included_addrs:
+            continue
+        if caller == callee:
+            continue
+        outgoing[caller].add(callee)
+        incoming[callee].add(caller)
+
+    return outgoing, incoming
+
+
+def _bfs_reachable_order(entrypoint_addr: str, outgoing: dict[str, set[str]]) -> list[str]:
+    visited: set[str] = set()
+    queue: deque[str] = deque([entrypoint_addr])
+    order: list[str] = []
+
+    while queue:
+        current = queue.popleft()
+        if current in visited:
+            continue
+        visited.add(current)
+        order.append(current)
+        for neighbor in sorted(outgoing.get(current, set()), key=_addr_key):
+            if neighbor not in visited:
+                queue.append(neighbor)
+
+    return order
+
+
+def build_callgraph_payload(
+    *,
+    entrypoint_name: str,
+    entrypoint_addr: str,
+    included_functions: dict[str, dict[str, Any]],
+    export_details: dict[str, dict[str, Any]],
+    raw_edges: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Build the canonical callgraph JSON payload from filtered internal functions."""
+    included_addrs = set(included_functions)
+    outgoing, incoming = _build_direct_internal_edges(raw_edges, included_addrs)
+    reachable_order = _bfs_reachable_order(entrypoint_addr, outgoing)
+    reachable_set = set(reachable_order)
+    unreachable = sorted(included_addrs - reachable_set, key=_addr_key)
+    ordered_addrs = reachable_order + unreachable
+
+    nodes: list[dict[str, Any]] = []
+    for addr in ordered_addrs:
+        detail = export_details[addr]
+        function_data = included_functions[addr]
+        filename = f"{_sanitize_filename(detail['name'])}__{addr}.c"
+        nodes.append(
+            {
+                "addr": addr,
+                "name": detail["name"],
+                "prototype": detail.get("prototype", ""),
+                "size": detail.get("size", function_data.get("size", "")),
+                "reachable_from_main": addr in reachable_set,
+                "decompilation_path": f"{DECOMPILATION_DIRNAME}/{filename}",
+                "callers": [
+                    {"addr": caller, "name": export_details[caller]["name"]}
+                    for caller in sorted(incoming.get(addr, set()), key=_addr_key)
+                ],
+                "callees": [
+                    {"addr": callee, "name": export_details[callee]["name"]}
+                    for callee in sorted(outgoing.get(addr, set()), key=_addr_key)
+                ],
+            }
+        )
+
+    return {
+        "entrypoint": {
+            "name": entrypoint_name,
+            "addr": entrypoint_addr,
+        },
+        "nodes": nodes,
+    }
+
+
+def build_manifest_payload(
+    *,
+    report: "ReadabilityImprovementReport",
+    entrypoint_addr: str,
+    total_functions_seen: int,
+    included_internal_functions: int,
+    reachable_from_main: int,
+    excluded_functions: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Build the canonical RE manifest JSON payload."""
+    excluded_counts = {
+        "external": 0,
+        "thunk": 0,
+        "other": 0,
+    }
+    for item in excluded_functions:
+        excluded_counts[item["classification"]] += 1
+
+    return {
+        "binary_path": report.binary_path,
+        "entrypoint": {
+            "name": report.entrypoint,
+            "addr": entrypoint_addr,
+        },
+        "stage1_result": {
+            "summary": report.summary,
+            "changes": report.changes,
+            "declared_types": report.declared_types,
+            "renamed_functions": report.renamed_functions,
+            "renamed_globals": report.renamed_globals,
+            "status": report.status,
+            "errors": report.errors,
+            "warnings": report.warnings,
+        },
+        "artifacts": {
+            "callgraph_user_defined": CALLGRAPH_FILENAME,
+            "decompilation_dir": DECOMPILATION_DIRNAME,
+        },
+        "stats": {
+            "total_functions_seen": total_functions_seen,
+            "included_internal_functions": included_internal_functions,
+            "reachable_from_main": reachable_from_main,
+            "unreachable_internal_functions": included_internal_functions
+            - reachable_from_main,
+            "excluded_external": excluded_counts["external"],
+            "excluded_thunk": excluded_counts["thunk"],
+            "excluded_other": excluded_counts["other"],
+        },
+        "excluded_functions": excluded_functions,
+    }
+
+
+async def _load_function_graph(server: "MCPServer") -> dict[str, Any]:
+    py_eval_result = await call_ida_tool_json(server, "py_eval", {"code": FUNCTION_GRAPH_SCRIPT})
+    stderr = py_eval_result.get("stderr")
+    if stderr:
+        raise RuntimeError(f"IDA py_eval failed while building function graph: {stderr}")
+
+    stdout = py_eval_result.get("stdout", "").strip()
+    if not stdout:
+        raise RuntimeError("IDA py_eval returned no function-graph payload.")
+
+    return json.loads(stdout)
+
+
+async def _load_export_details(
+    server: "MCPServer", included_functions: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    addrs = ",".join(sorted(included_functions, key=_addr_key))
+    exported = await call_ida_tool_json(server, "export_funcs", {"addrs": addrs, "format": "json"})
+    details: dict[str, dict[str, Any]] = {}
+    for function_data in exported.get("functions", []):
+        details[str(function_data["addr"])] = function_data
+    return details
+
+
+def _resolve_entrypoint_addr(
+    entrypoint_name: str, included_functions: dict[str, dict[str, Any]]
+) -> str:
+    for addr, function_data in included_functions.items():
+        if function_data["name"] == entrypoint_name:
+            return addr
+    raise RuntimeError(
+        f"Entrypoint '{entrypoint_name}' was not found in the filtered internal function set."
+    )
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
+
+def _write_decompilation_files(
+    decompilation_dir: Path, export_details: dict[str, dict[str, Any]]
+) -> None:
+    for addr, detail in export_details.items():
+        filename = f"{_sanitize_filename(detail['name'])}__{addr}.c"
+        (decompilation_dir / filename).write_text(detail.get("code", ""), encoding="utf-8")
+
+
+async def export_re_artifacts(
+    report: "ReadabilityImprovementReport",
+    *,
+    artifact_root: Path | None = None,
+    ida_mcp_server: "MCPServer | None" = None,
+) -> Path:
+    """Export deterministic RE artifacts for a successful readability pass."""
+    if report.status != "success":
+        raise ValueError("RE artifacts are only exported when stage 1 succeeds.")
+
+    artifact_root = artifact_root or Path.cwd() / PWN_AGENT_DIRNAME / RE_STAGE_DIRNAME
+    decompilation_dir = artifact_root / DECOMPILATION_DIRNAME
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    decompilation_dir.mkdir(parents=True, exist_ok=True)
+
+    server = ida_mcp_server or create_ida_mcp_server()
+    if server is None:
+        raise RuntimeError("IDA MCP server is not configured; cannot export RE artifacts.")
+
+    cleanup_server = ida_mcp_server is None
+    try:
+        function_graph = await _load_function_graph(server)
+        all_functions = sorted(function_graph["functions"], key=lambda item: _addr_key(item["addr"]))
+
+        included_functions: dict[str, dict[str, Any]] = {}
+        excluded_functions: list[dict[str, str]] = []
+        for function_data in all_functions:
+            classification, reason = classify_function(function_data)
+            if classification is None:
+                included_functions[function_data["addr"]] = function_data
+                continue
+            excluded_functions.append(
+                {
+                    "addr": function_data["addr"],
+                    "name": function_data["name"],
+                    "segment": function_data["segment"],
+                    "classification": classification,
+                    "reason": reason or "",
+                }
+            )
+
+        entrypoint_addr = _resolve_entrypoint_addr(report.entrypoint, included_functions)
+        export_details = await _load_export_details(server, included_functions)
+        callgraph_payload = build_callgraph_payload(
+            entrypoint_name=report.entrypoint,
+            entrypoint_addr=entrypoint_addr,
+            included_functions=included_functions,
+            export_details=export_details,
+            raw_edges=function_graph["edges"],
+        )
+        reachable_from_main = sum(
+            1 for node in callgraph_payload["nodes"] if node["reachable_from_main"]
+        )
+        manifest_payload = build_manifest_payload(
+            report=report,
+            entrypoint_addr=entrypoint_addr,
+            total_functions_seen=len(all_functions),
+            included_internal_functions=len(included_functions),
+            reachable_from_main=reachable_from_main,
+            excluded_functions=excluded_functions,
+        )
+
+        _write_decompilation_files(decompilation_dir, export_details)
+        _write_json(artifact_root / CALLGRAPH_FILENAME, callgraph_payload)
+        _write_json(artifact_root / MANIFEST_FILENAME, manifest_payload)
+        return (artifact_root / MANIFEST_FILENAME).resolve()
+    finally:
+        if cleanup_server:
+            await server.cleanup()

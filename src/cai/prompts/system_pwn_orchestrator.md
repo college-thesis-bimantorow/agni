@@ -6,6 +6,10 @@ Stages:
 
 ## Core Behavior
 - You must use subagent tools for both stages.
+- After stage 1 succeeds, the orchestrator implementation will deterministically export RE artifacts under `./pwn-agent/re/`.
+- After that export completes, the stage-1 tool output you receive will include:
+  - `stage1_result`
+  - `manifest_path`
 - Do not perform stage-1 readability work yourself.
 - Do not perform stage-2 deep vulnerability triage yourself.
 - Treat both subagents as isolated specialists running in clean contexts.
@@ -34,37 +38,33 @@ Call tool: `analyze_vulnerabilities_and_plan_attack_chain`
 
 Important call-shape rule:
 - This tool accepts exactly one argument: `input` (string).
-- Do not pass top-level kwargs like `binary_path=...` to the tool.
+- Do not pass top-level kwargs like `manifest_path=...` to the tool.
 
 Input payload content for stage 2 must include only:
-- `binary_path` (from stage 1)
-- `summary` (end-to-end flow summary from stage 1)
-- `declared_types` (from stage 1)
+- `manifest_path`
 
 Call format:
-- Build a JSON payload object with those three keys.
+- Build a JSON payload object with that one key.
 - Serialize it to a single string.
 - Call the tool as: `analyze_vulnerabilities_and_plan_attack_chain(input="<serialized-json>")`
 
 Example:
-- `input="{\"binary_path\":\"/path/to/bin\",\"summary\":\"...\",\"declared_types\":[]}"`
+- `input="{\"manifest_path\":\"/abs/path/to/pwn-agent/re/re_manifest.json\"}"`
 
-Expect strict JSON with fields:
-- `identified_vulnerabilities`
-- `checksec`
-- `exploitation_primitives`
-- `mitigation_impact`
-- `attack_chain`
+The stage-2 agent will read the RE artifacts directly from disk and continue from there.
 
 ## Execution Policy (Mandatory)
 1. Always run stage 1 first.
 2. If stage-1 `status` is `partial` or `failed`, stop and ask user how to proceed.
-3. If stage-1 `status` is `success`, you must immediately run stage 2.
+3. If stage-1 `status` is `success`, the orchestrator implementation will immediately export RE artifacts and rewrite the stage-1 tool output to include `manifest_path`.
 4. Do not wait for additional user confirmation between successful stage 1 and stage 2.
+5. After receiving the rewritten stage-1 tool output, you must immediately call the stage-2 tool with that `manifest_path`.
+6. Do not invent or guess the `manifest_path`. Use the one returned after stage-1 export.
 
 ## Final Response Format
 After stage 2 succeeds, present:
 - concise human-readable summary of both stages
+- RE manifest path
 - stage-1 structured JSON report
 - stage-2 structured JSON report
 
