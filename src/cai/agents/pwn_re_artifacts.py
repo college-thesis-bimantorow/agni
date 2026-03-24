@@ -19,6 +19,7 @@ PWN_AGENT_DIRNAME = "pwn-agent"
 RE_STAGE_DIRNAME = "re"
 DECOMPILATION_DIRNAME = "decompilation"
 CALLGRAPH_FILENAME = "callgraph_user_defined.json"
+FUNCTION_SEMANTICS_FILENAME = "function_semantics.json"
 MANIFEST_FILENAME = "re_manifest.json"
 PLT_SEGMENTS = {".plt", ".plt.sec", ".plt.got"}
 RUNTIME_HELPER_NAMES = {
@@ -221,6 +222,7 @@ def build_manifest_payload(
         "artifacts": {
             "callgraph_user_defined": CALLGRAPH_FILENAME,
             "decompilation_dir": DECOMPILATION_DIRNAME,
+            "function_semantics": FUNCTION_SEMANTICS_FILENAME,
         },
         "stats": {
             "total_functions_seen": total_functions_seen,
@@ -312,6 +314,56 @@ def _resolve_analysis_entrypoint(
     )
 
 
+def _build_function_semantics_payload(
+    report: "ReadabilityImprovementReport",
+    included_functions: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    semantics_by_addr = {entry.addr.strip().lower(): entry for entry in report.function_semantics}
+    included_addrs = set(included_functions)
+
+    missing = sorted(included_addrs - set(semantics_by_addr), key=_addr_key)
+    extra = sorted(set(semantics_by_addr) - included_addrs, key=_addr_key)
+    if missing or extra:
+        problems: list[str] = []
+        if missing:
+            problems.append(f"missing entries for {', '.join(missing)}")
+        if extra:
+            problems.append(f"unexpected entries for {', '.join(extra)}")
+        raise RuntimeError(
+            "Stage-1 function semantics coverage does not match the filtered internal function set: "
+            + "; ".join(problems)
+        )
+
+    functions: list[dict[str, Any]] = []
+    for addr in sorted(included_addrs, key=_addr_key):
+        semantic = semantics_by_addr[addr]
+        function_data = included_functions[addr]
+        name = semantic.name.strip()
+        purpose = semantic.purpose.strip()
+        if not addr or not name or not purpose:
+            raise RuntimeError(
+                f"Function semantics entry for {addr} must have non-empty addr, name, and purpose."
+            )
+        actual_name = str(function_data["name"])
+        if name != actual_name:
+            raise RuntimeError(
+                "Stage-1 function semantics name does not match the filtered internal function set: "
+                f"addr {addr} resolved to '{actual_name}', but semantics reported '{name}'."
+            )
+        functions.append(
+            {
+                "addr": addr,
+                "name": name,
+                "purpose": purpose,
+                "meaningful_inputs": semantic.meaningful_inputs,
+                "shared_state_touched": semantic.shared_state_touched,
+                "key_side_effects": semantic.key_side_effects,
+            }
+        )
+
+    return {"functions": functions}
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
 
@@ -370,6 +422,10 @@ async def export_re_artifacts(
             included_functions,
             excluded_functions,
         )
+        function_semantics_payload = _build_function_semantics_payload(
+            report,
+            included_functions,
+        )
         export_details = await _load_export_details(server, included_functions)
         callgraph_payload = build_callgraph_payload(
             entrypoint_name=resolved_entrypoint["name"],
@@ -392,6 +448,7 @@ async def export_re_artifacts(
 
         _write_decompilation_files(decompilation_dir, export_details)
         _write_json(artifact_root / CALLGRAPH_FILENAME, callgraph_payload)
+        _write_json(artifact_root / FUNCTION_SEMANTICS_FILENAME, function_semantics_payload)
         _write_json(artifact_root / MANIFEST_FILENAME, manifest_payload)
         return (artifact_root / MANIFEST_FILENAME).resolve()
     finally:

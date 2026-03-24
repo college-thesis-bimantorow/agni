@@ -29,6 +29,17 @@ class AnalysisEntrypoint(BaseModel):
     addr: str
 
 
+class FunctionSemanticSummary(BaseModel):
+    """Lightweight RE-focused semantic summary for one internal function."""
+
+    addr: str
+    name: str
+    purpose: str
+    meaningful_inputs: list[str] = Field(default_factory=list)
+    shared_state_touched: list[str] = Field(default_factory=list)
+    key_side_effects: list[str] = Field(default_factory=list)
+
+
 class ReadabilityImprovementReport(BaseModel):
     """Structured output for the readability stage."""
 
@@ -39,6 +50,7 @@ class ReadabilityImprovementReport(BaseModel):
     declared_types: list[str] = Field(default_factory=list)
     renamed_functions: list[str] = Field(default_factory=list)
     renamed_globals: list[str] = Field(default_factory=list)
+    function_semantics: list[FunctionSemanticSummary] = Field(default_factory=list)
     status: Literal["success", "partial", "failed"]
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -54,6 +66,7 @@ async def extract_readability_report_for_tool(run_result: RunResult) -> str:
             binary_path="",
             entrypoint=AnalysisEntrypoint(name="", addr=""),
             summary="Readability stage failed to produce a valid structured report.",
+            function_semantics=[],
             status="failed",
             errors=[f"Structured output validation error: {exc}"],
             warnings=[],
@@ -75,7 +88,7 @@ readability_improver_agent = Agent(
     name="Readability Improver Agent",
     description=(
         "Specialized reverse-engineering subagent that only improves pseudocode readability "
-        "in IDA and returns a strict 10-field report."
+        "in IDA and returns a strict structured report."
     ),
     instructions=create_system_prompt_renderer(readability_improver_prompt),
     tools=[

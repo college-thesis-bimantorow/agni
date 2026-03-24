@@ -36,6 +36,7 @@ Stage-1 tool output will be a JSON object with:
 - `declared_types`
 - `renamed_functions`
 - `renamed_globals`
+- `function_semantics`
 - `status`
 - `errors`
 - `warnings`

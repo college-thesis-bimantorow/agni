@@ -8,7 +8,11 @@ from mcp.types import CallToolResult, TextContent
 
 from cai.agents.pwn_orchestrator_agent import pwn_orchestrator_agent, run_readability_stage
 from cai.agents.pwn_re_artifacts import export_re_artifacts
-from cai.agents.readability_improver_agent import AnalysisEntrypoint, ReadabilityImprovementReport
+from cai.agents.readability_improver_agent import (
+    AnalysisEntrypoint,
+    FunctionSemanticSummary,
+    ReadabilityImprovementReport,
+)
 from cai.agents.vulnerability_attack_chain_agent import vulnerability_attack_chain_tool
 from cai.sdk.agents import Runner
 from tests.core.test_responses import get_final_output_message, get_function_tool_call
@@ -102,6 +106,40 @@ async def test_export_re_artifacts_writes_manifest_callgraph_and_decompilation(
         declared_types=["Applied AppointmentRecord."],
         renamed_functions=["0x1100 sub_1100 -> register_patient"],
         renamed_globals=["0x6000 qword_6000 -> g_patient_slots"],
+        function_semantics=[
+            FunctionSemanticSummary(
+                addr="0x1000",
+                name="main",
+                purpose="Main menu dispatcher for the challenge.",
+                meaningful_inputs=["menu choice"],
+                shared_state_touched=[],
+                key_side_effects=["dispatches to challenge handlers"],
+            ),
+            FunctionSemanticSummary(
+                addr="0x1100",
+                name="register_patient",
+                purpose="Registers a patient record and advances the workflow.",
+                meaningful_inputs=["patient registration input"],
+                shared_state_touched=[],
+                key_side_effects=["invokes insurance-change flow"],
+            ),
+            FunctionSemanticSummary(
+                addr="0x1200",
+                name="change_patient_insurance",
+                purpose="Updates insurance-related state for an existing patient.",
+                meaningful_inputs=[],
+                shared_state_touched=[],
+                key_side_effects=["mutates patient state"],
+            ),
+            FunctionSemanticSummary(
+                addr="0x2000",
+                name="win",
+                purpose="Hidden direct-goal helper.",
+                meaningful_inputs=[],
+                shared_state_touched=[],
+                key_side_effects=["direct challenge success path"],
+            ),
+        ],
         status="success",
         errors=[],
         warnings=[],
@@ -116,6 +154,7 @@ async def test_export_re_artifacts_writes_manifest_callgraph_and_decompilation(
     assert manifest_path == tmp_path / "pwn-agent" / "re" / "re_manifest.json"
     assert manifest["binary_path"] == "/tmp/chall"
     assert manifest["entrypoint"] == {"name": "main", "addr": "0x1000"}
+    assert manifest["artifacts"]["function_semantics"] == "function_semantics.json"
     assert manifest["stats"]["included_internal_functions"] == 4
     assert manifest["stats"]["reachable_from_main"] == 3
     assert manifest["stats"]["unreachable_internal_functions"] == 1
@@ -137,10 +176,15 @@ async def test_export_re_artifacts_writes_manifest_callgraph_and_decompilation(
     assert callgraph["nodes"][3]["reachable_from_main"] is False
 
     decompilation_dir = manifest_path.parent / "decompilation"
+    semantics = json.loads(
+        (manifest_path.parent / "function_semantics.json").read_text(encoding="utf-8")
+    )
     assert (decompilation_dir / "main__0x1000.c").read_text(encoding="utf-8") == (
         "int main(void) { return register_patient(); }\n"
     )
     assert (decompilation_dir / "win__0x2000.c").exists()
+    assert semantics["functions"][0]["name"] == "main"
+    assert semantics["functions"][3]["purpose"] == "Hidden direct-goal helper."
 
 
 @pytest.mark.asyncio
@@ -161,6 +205,7 @@ async def test_pwn_orchestrator_success_path_exports_and_runs_stage2(
                     declared_types=["Applied type."],
                     renamed_functions=[],
                     renamed_globals=[],
+                    function_semantics=[],
                     status="success",
                     errors=[],
                     warnings=[],

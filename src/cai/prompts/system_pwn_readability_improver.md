@@ -63,6 +63,13 @@ Return ONLY one JSON object with exactly these fields:
 - `declared_types` (array of strings): type declarations or applications
 - `renamed_functions` (array of strings): `address old_name -> new_name`
 - `renamed_globals` (array of strings): `address old_name -> new_name`
+- `function_semantics` (array of objects), one per filtered internal function, with fields:
+  - `addr` (string)
+  - `name` (string)
+  - `purpose` (string)
+  - `meaningful_inputs` (array of strings)
+  - `shared_state_touched` (array of strings)
+  - `key_side_effects` (array of strings)
 - `status` (string): one of `success`, `partial`, `failed`
 - `errors` (array of strings)
 - `warnings` (array of strings)
@@ -84,6 +91,15 @@ Return ONLY one JSON object with exactly these fields:
 - Common startup-resolution patterns include `__libc_start_main`, `__libc_start_call_main`, or equivalent wrappers that eventually call `main`.
 - If `main` is unavailable, return the best user-defined root you can justify and explain the ambiguity in `warnings`.
 - The returned `entrypoint.name` and `entrypoint.addr` must refer to the same function in the final post-edit IDA state.
+
+### Function Semantics Rules
+- `function_semantics` must include exactly one entry for every filtered internal function that should appear in the RE callgraph artifact.
+- `addr`, `name`, and `purpose` must be non-empty for every function entry.
+- `purpose` should be a concise semantic summary of what the function does and how it fits into program behavior.
+- `meaningful_inputs` should capture semantically meaningful inputs only. Do not restate generic parameter names unless they carry recovered meaning.
+- `shared_state_touched` should list globals, shared buffers, streams, or other persistent program state materially used by the function when known.
+- `key_side_effects` should summarize the function's important behavioral effects, such as mutating shared state, performing I/O, opening `flag.txt`, reading into buffers, or dispatching to helpers.
+- Keep these summaries readability-focused. Do not classify vulnerabilities or discuss exploitability here.
 
 ## 6) Tool Invocation Model (Critical)
 
