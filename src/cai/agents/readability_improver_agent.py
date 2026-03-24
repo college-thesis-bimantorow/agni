@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Literal
@@ -10,8 +11,9 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
-from cai.sdk.agents import Agent, OpenAIChatCompletionsModel, RunResult
+from cai.sdk.agents import Agent, OpenAIChatCompletionsModel, RunResult, function_tool
 from cai.agents.pwn_ida import create_ida_mcp_server
+from cai.agents.pwn_re_artifacts import validate_re_stage_output
 from cai.util import create_system_prompt_renderer, load_prompt_template
 
 from cai.tools.reconnaissance.generic_linux_command import (  # pylint: disable=import-error # noqa: E501
@@ -74,6 +76,31 @@ async def extract_readability_report_for_tool(run_result: RunResult) -> str:
         return fallback.model_dump_json()
 
 
+@function_tool(name_override="validate_re_stage_output")
+async def validate_re_stage_output_tool(candidate_report_json: str) -> str:
+    """Dry-run validate a candidate stage-1 report against the current IDA state."""
+    try:
+        report = ReadabilityImprovementReport.model_validate_json(candidate_report_json)
+    except Exception as exc:
+        return json.dumps(
+            {
+                "ok": False,
+                "errors": [
+                    {
+                        "type": "invalid_candidate_report_json",
+                        "message": f"Candidate report did not validate as ReadabilityImprovementReport: {exc}",
+                        "addr": None,
+                        "name": None,
+                    }
+                ],
+                "summary": "Validation failed: candidate report JSON is invalid.",
+            }
+        )
+
+    result = await validate_re_stage_output(report)
+    return result.model_dump_json()
+
+
 load_dotenv()
 model_name = os.getenv("CAI_MODEL", "alias1")
 ida_mcp_server = create_ida_mcp_server()
@@ -93,7 +120,8 @@ readability_improver_agent = Agent(
     instructions=create_system_prompt_renderer(readability_improver_prompt),
     tools=[
         generic_linux_command,
-        execute_code
+        execute_code,
+        validate_re_stage_output_tool,
     ],
     mcp_servers=mcp_servers,
     output_type=ReadabilityImprovementReport,

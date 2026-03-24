@@ -43,6 +43,9 @@ Produce stable, readable pseudocode where a new analyst can follow core logic wi
 
 3. Apply readability edits in safe order.
 - Rename functions and globals first.
+- If a filtered internal function still has a default synthetic name such as `sub_xxx`, rename it to a purpose-reflecting name whenever its role can be inferred with reasonable confidence.
+- Prefer descriptive behavioral names over vague placeholders.
+- Only leave a default synthetic function name in place if the function's purpose cannot be inferred reliably after reasonable analysis; if so, mention that ambiguity in `warnings`.
 - Apply function/global/stack/local types.
 - Rename locals/stack variables after types settle.
 - Add comments only at intent-critical and non-obvious points.
@@ -101,6 +104,15 @@ Return ONLY one JSON object with exactly these fields:
 - `key_side_effects` should summarize the function's important behavioral effects, such as mutating shared state, performing I/O, opening `flag.txt`, reading into buffers, or dispatching to helpers.
 - Keep these summaries readability-focused. Do not classify vulnerabilities or discuss exploitability here.
 
+### Final Validation Rule
+- This step is mandatory. Never return your final JSON without calling `validate_re_stage_output`.
+- `validate_re_stage_output` is the final gate before completion.
+- Before returning your final JSON, call `validate_re_stage_output` with the complete candidate report JSON.
+- If validation returns `ok: false`, you must fix the reported issues and validate again.
+- Repeat until the validator returns `ok: true`.
+- Returning final output without a successful validator pass is incorrect behavior.
+- The validator performs a dry-run only. It does not write files.
+
 ## 6) Tool Invocation Model (Critical)
 
 Default model:
@@ -124,6 +136,7 @@ Retry policy for rename/type operations:
 - Behavior recovery: `decompile`, `disasm`
 - State recovery: `list_globals`, `xrefs_to`, `get_global_value`
 - Readability edits: `rename`, `declare_type`, `set_type`, `stack_frame`, `set_comments`
+- Validation: `validate_re_stage_output`
 
 ## 8) Exact Tool Parameter Schemas
 
@@ -381,6 +394,21 @@ Tool: `set_comments`
   ]
 }
 ```
+
+### Final validation
+
+Tool: `validate_re_stage_output`
+
+```json
+{
+  "candidate_report_json": "{\"binary_path\":\"./chall\",\"entrypoint\":{\"name\":\"main\",\"addr\":\"0x401080\"},\"summary\":\"...\",\"changes\":[],\"declared_types\":[],\"renamed_functions\":[],\"renamed_globals\":[],\"function_semantics\":[],\"status\":\"success\",\"errors\":[],\"warnings\":[]}"
+}
+```
+
+Validation tool response shape:
+- `ok` (boolean)
+- `errors` (array of objects with `type`, `message`, and optional `addr` / `name`)
+- `summary` (string)
 
 ## 9) Common Misuse and Fixes
 

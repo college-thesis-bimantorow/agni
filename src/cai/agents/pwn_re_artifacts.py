@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 from cai.agents.pwn_ida import call_ida_tool_json, create_ida_mcp_server
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from cai.agents.readability_improver_agent import AnalysisEntrypoint
@@ -74,6 +75,23 @@ for func_ea in idautils.Functions():
 
 print(json.dumps(payload, sort_keys=True))
 """.strip()
+
+
+class REStageValidationError(BaseModel):
+    """Structured validation error for stage-1 RE output."""
+
+    type: str
+    message: str
+    addr: str | None = None
+    name: str | None = None
+
+
+class REStageValidationResult(BaseModel):
+    """Validation result for a candidate stage-1 readability report."""
+
+    ok: bool
+    errors: list[REStageValidationError] = Field(default_factory=list)
+    summary: str
 
 
 def _addr_key(addr: str) -> int:
@@ -262,6 +280,31 @@ async def _load_export_details(
     return details
 
 
+def _collect_function_sets(
+    function_graph: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, str]]]:
+    all_functions = sorted(function_graph["functions"], key=lambda item: _addr_key(item["addr"]))
+
+    included_functions: dict[str, dict[str, Any]] = {}
+    excluded_functions: list[dict[str, str]] = []
+    for function_data in all_functions:
+        classification, reason = classify_function(function_data)
+        if classification is None:
+            included_functions[function_data["addr"]] = function_data
+            continue
+        excluded_functions.append(
+            {
+                "addr": function_data["addr"],
+                "name": function_data["name"],
+                "segment": function_data["segment"],
+                "classification": classification,
+                "reason": reason or "",
+            }
+        )
+
+    return all_functions, included_functions, excluded_functions
+
+
 def _resolve_analysis_entrypoint(
     entrypoint: "AnalysisEntrypoint",
     included_functions: dict[str, dict[str, Any]],
@@ -314,6 +357,32 @@ def _resolve_analysis_entrypoint(
     )
 
 
+def _validate_analysis_entrypoint(
+    entrypoint: "AnalysisEntrypoint",
+    included_functions: dict[str, dict[str, Any]],
+    excluded_functions: list[dict[str, str]],
+) -> tuple[dict[str, str] | None, list[REStageValidationError]]:
+    try:
+        return (
+            _resolve_analysis_entrypoint(entrypoint, included_functions, excluded_functions),
+            [],
+        )
+    except RuntimeError as exc:
+        reported_addr = entrypoint.addr.strip().lower() or None
+        reported_name = entrypoint.name.strip() or None
+        return (
+            None,
+            [
+                REStageValidationError(
+                    type="invalid_entrypoint",
+                    message=str(exc),
+                    addr=reported_addr,
+                    name=reported_name,
+                )
+            ],
+        )
+
+
 def _build_function_semantics_payload(
     report: "ReadabilityImprovementReport",
     included_functions: dict[str, dict[str, Any]],
@@ -364,6 +433,125 @@ def _build_function_semantics_payload(
     return {"functions": functions}
 
 
+def _validate_function_semantics(
+    report: "ReadabilityImprovementReport",
+    included_functions: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[REStageValidationError]]:
+    semantics_by_addr = {entry.addr.strip().lower(): entry for entry in report.function_semantics}
+    included_addrs = set(included_functions)
+    errors: list[REStageValidationError] = []
+
+    for addr in sorted(included_addrs - set(semantics_by_addr), key=_addr_key):
+        function_data = included_functions[addr]
+        errors.append(
+            REStageValidationError(
+                type="missing_function_semantics",
+                message="Missing function semantics entry for filtered internal function.",
+                addr=addr,
+                name=str(function_data["name"]),
+            )
+        )
+
+    for addr in sorted(set(semantics_by_addr) - included_addrs, key=_addr_key):
+        semantic = semantics_by_addr[addr]
+        errors.append(
+            REStageValidationError(
+                type="unexpected_function_semantics",
+                message="Function semantics entry does not belong to the filtered internal function set.",
+                addr=addr,
+                name=semantic.name.strip() or None,
+            )
+        )
+
+    for addr in sorted(included_addrs & set(semantics_by_addr), key=_addr_key):
+        semantic = semantics_by_addr[addr]
+        actual_name = str(included_functions[addr]["name"])
+        name = semantic.name.strip()
+        purpose = semantic.purpose.strip()
+        if not name:
+            errors.append(
+                REStageValidationError(
+                    type="empty_function_semantics_name",
+                    message="Function semantics entry must have a non-empty name.",
+                    addr=addr,
+                    name=actual_name,
+                )
+            )
+        if not purpose:
+            errors.append(
+                REStageValidationError(
+                    type="empty_function_semantics_purpose",
+                    message="Function semantics entry must have a non-empty purpose.",
+                    addr=addr,
+                    name=actual_name,
+                )
+            )
+        if name and name != actual_name:
+            errors.append(
+                REStageValidationError(
+                    type="mismatched_function_semantics_name",
+                    message=(
+                        "Function semantics entry name does not match the filtered internal "
+                        f"function set. IDA resolved {addr} to '{actual_name}', but semantics "
+                        f"reported '{name}'."
+                    ),
+                    addr=addr,
+                    name=name,
+                )
+            )
+
+    if errors:
+        return None, errors
+
+    return _build_function_semantics_payload(report, included_functions), []
+
+
+async def validate_re_stage_output(
+    report: "ReadabilityImprovementReport",
+    *,
+    ida_mcp_server: "MCPServer | None" = None,
+) -> REStageValidationResult:
+    """Dry-run validate a candidate stage-1 report against the current IDA state."""
+    server = ida_mcp_server or create_ida_mcp_server()
+    if server is None:
+        return REStageValidationResult(
+            ok=False,
+            errors=[
+                REStageValidationError(
+                    type="ida_mcp_not_configured",
+                    message="IDA MCP server is not configured; cannot validate stage-1 output.",
+                )
+            ],
+            summary="Validation failed: IDA MCP server is not configured.",
+        )
+
+    cleanup_server = ida_mcp_server is None
+    try:
+        function_graph = await _load_function_graph(server)
+        _, included_functions, excluded_functions = _collect_function_sets(function_graph)
+        _, entrypoint_errors = _validate_analysis_entrypoint(
+            report.entrypoint,
+            included_functions,
+            excluded_functions,
+        )
+        _, semantics_errors = _validate_function_semantics(report, included_functions)
+        errors = entrypoint_errors + semantics_errors
+        if errors:
+            return REStageValidationResult(
+                ok=False,
+                errors=errors,
+                summary=f"Validation failed with {len(errors)} error(s).",
+            )
+        return REStageValidationResult(
+            ok=True,
+            errors=[],
+            summary="Validation passed.",
+        )
+    finally:
+        if cleanup_server:
+            await server.cleanup()
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
 
@@ -398,38 +586,27 @@ async def export_re_artifacts(
     cleanup_server = ida_mcp_server is None
     try:
         function_graph = await _load_function_graph(server)
-        all_functions = sorted(function_graph["functions"], key=lambda item: _addr_key(item["addr"]))
+        all_functions, included_functions, excluded_functions = _collect_function_sets(
+            function_graph
+        )
 
-        included_functions: dict[str, dict[str, Any]] = {}
-        excluded_functions: list[dict[str, str]] = []
-        for function_data in all_functions:
-            classification, reason = classify_function(function_data)
-            if classification is None:
-                included_functions[function_data["addr"]] = function_data
-                continue
-            excluded_functions.append(
-                {
-                    "addr": function_data["addr"],
-                    "name": function_data["name"],
-                    "segment": function_data["segment"],
-                    "classification": classification,
-                    "reason": reason or "",
-                }
-            )
-
-        resolved_entrypoint = _resolve_analysis_entrypoint(
+        resolved_entrypoint, entrypoint_errors = _validate_analysis_entrypoint(
             report.entrypoint,
             included_functions,
             excluded_functions,
         )
-        function_semantics_payload = _build_function_semantics_payload(
+        function_semantics_payload, semantics_errors = _validate_function_semantics(
             report,
             included_functions,
         )
+        errors = entrypoint_errors + semantics_errors
+        if errors:
+            raise RuntimeError("; ".join(error.message for error in errors))
+
         export_details = await _load_export_details(server, included_functions)
         callgraph_payload = build_callgraph_payload(
-            entrypoint_name=resolved_entrypoint["name"],
-            entrypoint_addr=resolved_entrypoint["addr"],
+            entrypoint_name=resolved_entrypoint["name"],  # type: ignore[index]
+            entrypoint_addr=resolved_entrypoint["addr"],  # type: ignore[index]
             included_functions=included_functions,
             export_details=export_details,
             raw_edges=function_graph["edges"],
@@ -439,7 +616,7 @@ async def export_re_artifacts(
         )
         manifest_payload = build_manifest_payload(
             report=report,
-            resolved_entrypoint=resolved_entrypoint,
+            resolved_entrypoint=resolved_entrypoint,  # type: ignore[arg-type]
             total_functions_seen=len(all_functions),
             included_internal_functions=len(included_functions),
             reachable_from_main=reachable_from_main,
