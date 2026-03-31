@@ -34,7 +34,7 @@ Produce stable, readable pseudocode where a new analyst can follow core logic wi
 
 1. Discover target surface.
 - Use function/import discovery to isolate internal logic.
-- Start from `main`, then prioritize high-impact callees/handlers.
+- Resolve the primary user-defined analysis root first, usually `main`, then prioritize high-impact callees/handlers.
 
 2. Recover structure before mass edits.
 - Decompile key functions.
@@ -108,8 +108,10 @@ Return ONLY one JSON object with exactly these fields:
 - This step is mandatory. Never return your final JSON without calling `validate_re_stage_output`.
 - `validate_re_stage_output` is the final gate before completion.
 - Before returning your final JSON, call `validate_re_stage_output` with the complete candidate report JSON.
-- If validation returns `ok: false`, you must fix the reported issues and validate again.
-- Repeat until the validator returns `ok: true`.
+- If validation returns `ok: false`, you must fix the reported issues and then call `validate_re_stage_output` again on the updated candidate JSON.
+- Every time you revise the candidate final JSON after a failed validation, you must run the validator again before returning output.
+- Do not assume that one successful or failed validation attempt carries over after later edits.
+- Repeat this fix -> validate -> fix -> validate loop until the validator returns `ok: true` for the exact JSON you are about to return.
 - Returning final output without a successful validator pass is incorrect behavior.
 - The validator performs a dry-run only. It does not write files.
 
@@ -401,7 +403,7 @@ Tool: `validate_re_stage_output`
 
 ```json
 {
-  "candidate_report_json": "{\"binary_path\":\"./chall\",\"entrypoint\":{\"name\":\"main\",\"addr\":\"0x401080\"},\"summary\":\"...\",\"changes\":[],\"declared_types\":[],\"renamed_functions\":[],\"renamed_globals\":[],\"function_semantics\":[],\"status\":\"success\",\"errors\":[],\"warnings\":[]}"
+  "candidate_report_json": "{\"binary_path\":\"./chall\",\"entrypoint\":{\"name\":\"main\",\"addr\":\"0x401080\"},\"summary\":\"Menu-driven challenge binary with one hidden helper path.\",\"changes\":[\"Renamed sub_4011B0 -> print_flag_gate\"],\"declared_types\":[],\"renamed_functions\":[\"0x4011B0 sub_4011B0 -> print_flag_gate\"],\"renamed_globals\":[],\"function_semantics\":[{\"addr\":\"0x401080\",\"name\":\"main\",\"purpose\":\"Top-level menu dispatcher.\",\"meaningful_inputs\":[\"menu choice\"],\"shared_state_touched\":[],\"key_side_effects\":[\"dispatches into challenge handlers\"]}],\"status\":\"success\",\"errors\":[],\"warnings\":[]}"
 }
 ```
 
@@ -427,6 +429,9 @@ Validation tool response shape:
 - Misuse: edits appear not reflected.
 - Fix: re-run `decompile`; re-apply function signature when needed.
 
+- Misuse: `list_funcs` is empty or incomplete and analysis stalls.
+- Fix: resolve the primary user-defined analysis root via startup logic and `lookup_funcs`, then expand with `callees` or `callgraph`.
+
 ## 10) Guardrails and Prohibited Tools (Readability-Only)
 
 Do not use unless explicitly requested for a non-readability task:
@@ -437,40 +442,21 @@ Do not use unless explicitly requested for a non-readability task:
 - `define_code`
 - `define_func`
 
-## 11) Optional Parallel Wrapper (Only if Runtime Requires It)
+## 11) Quick Start Checklist
 
-Use parallel wrapper only for independent calls.
-Do not parallelize dependent operations (example: rename then type by renamed symbol).
+1. Resolve the primary user-defined analysis root (`main` when available).
+2. `list_funcs` + `imports`; if `list_funcs` is empty or unreliable, pivot immediately to `lookup_funcs(<analysis-root>)`.
+3. `decompile(<analysis-root>)` + `callees(<analysis-root>)`.
+4. Decompile key handlers.
+5. Recover global context (`xrefs_to`, `list_globals`, `get_global_value`).
+6. Batch rename functions/globals.
+7. Declare structs and apply types.
+8. Rename stack/locals.
+9. Add concise comments at intent-critical addresses.
+10. Re-decompile all touched paths and verify readability.
+11. Validate the final stage-1 JSON handoff with `validate_re_stage_output` before returning it.
 
-```json
-{
-  "tool_uses": [
-    {
-      "recipient_name": "functions.decompile",
-      "parameters": {"addr": "0x1415"}
-    },
-    {
-      "recipient_name": "functions.decompile",
-      "parameters": {"addr": "0x18DD"}
-    }
-  ]
-}
-```
-
-## 12) Quick Start Checklist
-
-1. `list_funcs` + `imports`.
-2. `decompile(main)` + `callees(main)`.
-3. Decompile key handlers.
-4. Recover global context (`xrefs_to`, `list_globals`, `get_global_value`).
-5. Batch rename functions/globals.
-6. Declare structs and apply types.
-7. Rename stack/locals.
-8. Add concise comments at intent-critical addresses.
-9. Re-decompile all touched paths and verify readability.
-10. Produce handoff summary for vulnerability triage agent.
-
-## 13) Final Quality Gate Checklist
+## 12) Final Quality Gate Checklist
 
 Before finishing, verify all are true:
 - Core execution path no longer relies on opaque `sub_xxx` names where behavior is understood.
@@ -478,4 +464,4 @@ Before finishing, verify all are true:
 - Important weird offsets/branches are annotated with neutral comments.
 - Rename/type/comment edits are reflected in fresh decompilation output.
 - No behavior-changing operations were used (patching/flow changes).
-- Handoff summary is complete and scoped to readability only.
+- Final validated stage-1 JSON handoff is complete and scoped to readability only.
