@@ -282,7 +282,7 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                             break
                         continue
                     
-                    output = os.read(self.master, 4096).decode('utf-8', errors='replace')
+                    output = os.read(self.master, 4096).decode('utf-8', errors='surrogateescape')
 
                     if output is not None and output != "":
                         # Append raw chunk so interactive tools (nc, tail -f) show partial states

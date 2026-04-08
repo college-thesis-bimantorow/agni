@@ -12,6 +12,12 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from cai.agents.pwn_re_artifacts import export_re_artifacts
+from cai.agents.pwn_exploiter_agent import (
+    Stage3FinalResult,
+    extract_stage3_final_result_for_tool,
+    pwn_exploiter_agent,
+    validate_stage3_artifacts,
+)
 from cai.agents.readability_improver_agent import (
     ReadabilityImprovementReport,
     extract_readability_report_for_tool,
@@ -81,6 +87,26 @@ def _build_stage2_wrapper_output(
         },
     }
     return json.dumps(payload)
+
+
+def _build_stage3_failure_result(
+    *,
+    summary: str,
+    solve_script_path: Path | None = None,
+    exploit_report_path: Path | None = None,
+    writeup_path: Path | None = None,
+    flag_output_path: Path | None = None,
+) -> str:
+    result = Stage3FinalResult(
+        status="failed",
+        summary=summary,
+        solve_script_path=str(solve_script_path) if solve_script_path else "",
+        exploit_report_path=str(exploit_report_path) if exploit_report_path else "",
+        writeup_path=str(writeup_path) if writeup_path else "",
+        flag_output_path=str(flag_output_path) if flag_output_path else None,
+        consistency_verified=False,
+    )
+    return result.model_dump_json()
 
 
 @function_tool(name_override="run_readability_stage")
@@ -157,16 +183,50 @@ async def run_vulnerability_analysis_stage(
     )
 
 
+@function_tool(name_override="run_exploit_stage")
+async def run_exploit_stage(
+    context: RunContextWrapper[Any], input: str
+) -> str:
+    """Run stage 3, validate its final schema, and verify required artifacts."""
+    run_result = await Runner.run(
+        starting_agent=pwn_exploiter_agent,
+        input=input,
+        context=context.context,
+    )
+
+    stage3_json = await extract_stage3_final_result_for_tool(run_result)
+    result = Stage3FinalResult.model_validate_json(stage3_json)
+
+    try:
+        validate_stage3_artifacts(result)
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        logger.exception("Stage-3 wrapper failed during artifact validation.")
+        solve_path = Path(result.solve_script_path) if result.solve_script_path else None
+        report_path = Path(result.exploit_report_path) if result.exploit_report_path else None
+        writeup_path = Path(result.writeup_path) if result.writeup_path else None
+        flag_path = Path(result.flag_output_path) if result.flag_output_path else None
+        return _build_stage3_failure_result(
+            summary=f"Stage 3 artifact validation failed: {exc}",
+            solve_script_path=solve_path,
+            exploit_report_path=report_path,
+            writeup_path=writeup_path,
+            flag_output_path=flag_path,
+        )
+
+    return result.model_dump_json()
+
+
 pwn_orchestrator_agent = Agent(
     name="Pwn Orchestrator Agent",
     description=(
         "Pipeline orchestrator for pwn workflows. It runs readability improvement first, "
-        "then vulnerability analysis and attack-chain planning via specialized subagent tools."
+        "then vulnerability analysis, then stage-3 exploitation via specialized subagent tools."
     ),
     instructions=create_system_prompt_renderer(orchestrator_prompt),
     tools=[
         run_readability_stage,
         run_vulnerability_analysis_stage,
+        run_exploit_stage,
     ],
     model=OpenAIChatCompletionsModel(
         model=model_name,
