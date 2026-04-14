@@ -168,7 +168,15 @@ def _get_container_workspace_path() -> str:
 class ShellSession:  # pylint: disable=too-many-instance-attributes
     """Class to manage interactive shell sessions"""
 
-    def __init__(self, command, session_id=None, ctf=None, workspace_dir=None, container_id=None): # noqa E501
+    def __init__(
+        self,
+        command,
+        session_id=None,
+        ctf=None,
+        workspace_dir=None,
+        container_id=None,
+        emit_session_events=True,
+    ): # noqa E501
         self.session_id = session_id or str(uuid.uuid4())[:8]
         self.command = command  
         self.ctf = ctf
@@ -188,6 +196,12 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
         self.output_buffer = []
         self.is_running = False
         self.last_activity = time.time()
+        self.emit_session_events = emit_session_events
+
+    def _append_internal_output(self, message):
+        """Append non-target session metadata only when enabled for this session."""
+        if self.emit_session_events:
+            self.output_buffer.append(message)
 
     def start(self):
         """Start the shell session in the appropriate environment.
@@ -215,14 +229,14 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                     universal_newlines=True,
                 )
                 self.is_running = True
-                self.output_buffer.append(
+                self._append_internal_output(
                     f"[Session {self.session_id}] Started in container {self.container_id[:12]}: "
                     f"{start_message_cmd} in {self.workspace_dir}"
                 )
                 threading.Thread(target=self._read_output, daemon=True).start()
                 return None
             except Exception as e:
-                self.output_buffer.append(f"Error starting container session: {str(e)}")
+                self._append_internal_output(f"Error starting container session: {str(e)}")
                 self.is_running = False
                 return str(e)
 
@@ -230,7 +244,7 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
         if self.ctf:
             try:
                 self.is_running = True
-                self.output_buffer.append(
+                self._append_internal_output(
                     f"[Session {self.session_id}] Started CTF command: {self.command}"
                 )
                 output = self.ctf.get_shell(self.command)
@@ -240,7 +254,7 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                 self.is_running = False
                 return None
             except Exception as e:  # pylint: disable=broad-except
-                self.output_buffer.append(f"Error executing CTF command: {str(e)}")
+                self._append_internal_output(f"Error executing CTF command: {str(e)}")
                 self.is_running = False
                 return str(e)
 
@@ -258,11 +272,11 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                 universal_newlines=True,
             )
             self.is_running = True
-            self.output_buffer.append(f"[Session {self.session_id}] Started: {self.command}")
+            self._append_internal_output(f"[Session {self.session_id}] Started: {self.command}")
             # Start a thread to read output
             threading.Thread(target=self._read_output, daemon=True).start()
         except Exception as e:  # pylint: disable=broad-except
-            self.output_buffer.append(f"Error starting local session: {str(e)}")
+            self._append_internal_output(f"Error starting local session: {str(e)}")
             self.is_running = False
             return str(e)
     def _read_output(self):
@@ -302,10 +316,14 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                             break
                 except UnicodeDecodeError as e:
                     # Handle unicode decode errors gracefully
-                    self.output_buffer.append(f"[Session {self.session_id}] Unicode decode error in output\n")
+                    self._append_internal_output(
+                        f"[Session {self.session_id}] Unicode decode error in output\n"
+                    )
                     continue
                 except Exception as read_err: 
-                    self.output_buffer.append(f"Error reading output buffer: {str(read_err)}\n")
+                    self._append_internal_output(
+                        f"Error reading output buffer: {str(read_err)}\n"
+                    )
                     self.is_running = False
                     break
                     
@@ -314,7 +332,7 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                     time.sleep(0.05)
                     
         except Exception as e:
-            self.output_buffer.append(f"Error in read_output loop: {str(e)}")
+            self._append_internal_output(f"Error in read_output loop: {str(e)}")
             self.is_running = False
             return str(e)
     
@@ -349,18 +367,27 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                 input_data_bytes = (input_data.rstrip() + "\n").encode()
                 bytes_written = os.write(self.master, input_data_bytes)
                 if bytes_written != len(input_data_bytes):
-                     self.output_buffer.append(f"[Session {self.session_id}] Warning: Partial input write.")
+                     self._append_internal_output(
+                         f"[Session {self.session_id}] Warning: Partial input write."
+                     )
                 self.last_activity = time.time()
                 return "Input sent to session"
             else:
                 return "Session PTY not available for input"
         except Exception as e:  # pylint: disable=broad-except
-            self.output_buffer.append(f"Error sending input: {str(e)}")
+            self._append_internal_output(f"Error sending input: {str(e)}")
             return f"Error sending input: {str(e)}"
 
     def get_output(self, clear=True):
         """Get and optionally clear the output buffer"""
         output = "\n".join(self.output_buffer)
+        if clear:
+            self.output_buffer = []
+        return output
+
+    def get_exact_output(self, clear=True):
+        """Get output preserving the original decoded chunk boundaries."""
+        output = "".join(self.output_buffer)
         if clear:
             self.output_buffer = []
         return output
@@ -395,10 +422,12 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
             self.is_running = False
 
             if self.process:
+                pgid = None
                 # Try to terminate the process group
                 try:
                     pgid = os.getpgid(self.process.pid)
-                    os.killpg(pgid, signal.SIGTERM) 
+                    os.killpg(pgid, signal.SIGTERM)
+                    self.process.wait(timeout=0.2)
                 except ProcessLookupError:
                      pass # Process already gone
                 except subprocess.TimeoutExpired:
@@ -408,14 +437,18 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
                               os.killpg(pgid, signal.SIGKILL) # Force kill
                           else:
                               self.process.kill()
+                          self.process.wait(timeout=0.2)
                      except ProcessLookupError:
                           pass # Already gone
+                     except subprocess.TimeoutExpired:
+                          termination_message += " (Warning: Process did not exit after SIGKILL)"
                      except Exception as kill_err:
                           termination_message = f" (Error during SIGKILL: {kill_err})"
                 except Exception as term_err: # Catch other errors during SIGTERM
                      termination_message = f" (Error during SIGTERM: {term_err})"
                      try:
                          self.process.kill()
+                         self.process.wait(timeout=0.2)
                      except Exception: pass # Ignore nested errors
 
 
@@ -442,13 +475,24 @@ class ShellSession:  # pylint: disable=too-many-instance-attributes
 
 def create_shell_session(command, ctf=None, container_id=None, **kwargs):
     """Create a new shell session in the correct workspace/environment."""
+    emit_session_events = kwargs.pop("emit_session_events", True)
     if container_id:
-        session = ShellSession(command, ctf=ctf, container_id=container_id)
+        session = ShellSession(
+            command,
+            ctf=ctf,
+            container_id=container_id,
+            emit_session_events=emit_session_events,
+        )
     else:
         workspace_dir = _get_workspace_dir()
-        session = ShellSession(command, ctf=ctf, workspace_dir=workspace_dir)
+        session = ShellSession(
+            command,
+            ctf=ctf,
+            workspace_dir=workspace_dir,
+            emit_session_events=emit_session_events,
+        )
 
-    session.start()
+    start_error = session.start()
     if session.is_running or (ctf and not session.is_running):
          # Register session and assign friendly ID
          global SESSION_COUNTER
@@ -460,7 +504,7 @@ def create_shell_session(command, ctf=None, container_id=None, **kwargs):
          REVERSE_SESSION_MAP[session.session_id] = friendly
          return session.session_id
     else:
-         error_msg = session.get_output(clear=True)
+         error_msg = session.get_output(clear=True) or start_error or "Unknown session startup failure."
          print(color(f"Failed to start session: {error_msg}", fg="red"))
          return f"Failed to start session: {error_msg}"
 
@@ -539,6 +583,16 @@ def get_session_output(session_id, clear=True, stdout=True):
     output = session.get_output(clear)
     
     return output
+
+
+def get_session_exact_output(session_id, clear=True):
+    """Get session output without altering decoded chunk boundaries."""
+    resolved = _resolve_session_id(session_id)
+    if not resolved or resolved not in ACTIVE_SESSIONS:
+        return f"Session {session_id} not found"
+
+    session = ACTIVE_SESSIONS[resolved]
+    return session.get_exact_output(clear)
 
 
 def terminate_session(session_id):

@@ -6,27 +6,111 @@ import asyncio
 import json
 import os
 import shlex
+import signal
 import time
 from pathlib import Path
 
 from cai.sdk.agents import function_tool
 from cai.tools.common import (
     ACTIVE_SESSIONS,
-    _resolve_session_id,
     create_shell_session,
-    get_session_output,
     terminate_session,
 )
+
+POLL_INTERVAL_SECONDS = 0.05
+IDLE_SETTLE_SECONDS = 0.2
+
+_ACTIVE_PROBE_SESSION_ID: str | None = None
 
 
 def _json_status(status: str, **payload: object) -> str:
     return json.dumps({"status": status, **payload})
 
 
-def _clean_session_output(output: str) -> str:
-    lines = output.splitlines(keepends=True)
-    cleaned_lines = [line for line in lines if not line.startswith("[Session ")]
-    return "".join(cleaned_lines)
+def terminate_active_probe_session() -> None:
+    """Best-effort cleanup for the single active Stage 3 probe session."""
+    global _ACTIVE_PROBE_SESSION_ID
+    if _ACTIVE_PROBE_SESSION_ID is None:
+        return
+
+    try:
+        if _ACTIVE_PROBE_SESSION_ID in ACTIVE_SESSIONS:
+            terminate_session(_ACTIVE_PROBE_SESSION_ID)
+    finally:
+        _ACTIVE_PROBE_SESSION_ID = None
+
+
+def _get_active_probe_session():
+    global _ACTIVE_PROBE_SESSION_ID
+    if _ACTIVE_PROBE_SESSION_ID is None:
+        return None
+
+    session = ACTIVE_SESSIONS.get(_ACTIVE_PROBE_SESSION_ID)
+    if session is None:
+        _ACTIVE_PROBE_SESSION_ID = None
+    return session
+
+
+def _get_probe_exit_code(session) -> int | None:
+    process = getattr(session, "process", None)
+    if process is None:
+        raise RuntimeError("Probe session has no subprocess to poll.")
+    return process.poll()
+
+
+def _derive_crash_signal(exit_code: int | None) -> str | None:
+    if exit_code is None or exit_code >= 0:
+        return None
+
+    try:
+        return signal.Signals(abs(exit_code)).name
+    except ValueError:
+        return None
+
+
+async def _collect_probe_output(session_id: str, timeout_ms: int) -> tuple[str, bool]:
+    budget_seconds = max(0.0, timeout_ms / 1000.0)
+    deadline = time.monotonic() + budget_seconds
+    output_parts: list[str] = []
+    first_output_seen = False
+    last_output_at: float | None = None
+
+    while True:
+        session = ACTIVE_SESSIONS.get(session_id)
+        if session is None:
+            break
+
+        chunk = session.get_exact_output(clear=True)
+        now = time.monotonic()
+        if chunk:
+            output_parts.append(chunk)
+            first_output_seen = True
+            last_output_at = now
+
+        exit_code = _get_probe_exit_code(session)
+        if exit_code is not None:
+            break
+
+        if first_output_seen and last_output_at is not None:
+            if now - last_output_at >= IDLE_SETTLE_SECONDS:
+                break
+
+        remaining = deadline - now
+        if remaining <= 0:
+            return "".join(output_parts), True
+
+        await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
+
+    return "".join(output_parts), False
+
+
+def _encode_probe_input(data: str, encoding: str) -> bytes:
+    if encoding == "text":
+        return data.encode("utf-8")
+    if encoding == "hex":
+        normalized = "".join(data.split())
+        return bytes.fromhex(normalized)
+    raise ValueError(f"Unsupported encoding: {encoding}")
 
 
 @function_tool(name_override="probe_start")
@@ -35,7 +119,7 @@ async def probe_start(
     argv: list[str] | None = None,
     startup_timeout_ms: int = 1000,
 ) -> str:
-    """Launch the target binary in a persistent interactive probe session."""
+    """Launch the target binary in the one active persistent probe session."""
     argv = argv or []
     target = Path(binary_path).expanduser()
     if not target.exists():
@@ -43,89 +127,75 @@ async def probe_start(
     if not target.is_file():
         return _json_status("error", error=f"Binary path is not a file: {target}")
 
+    terminate_active_probe_session()
+
     argv_quoted = " ".join(shlex.quote(arg) for arg in argv)
     exec_target = shlex.quote(str(target.resolve()))
     command = f"cd {shlex.quote(str(target.parent.resolve()))} && exec {exec_target}"
     if argv_quoted:
         command = f"{command} {argv_quoted}"
-    session_id = create_shell_session(command)
+
+    session_id = create_shell_session(command, emit_session_events=False)
     if session_id.startswith("Failed to start session:"):
         return _json_status("error", error=session_id)
 
-    session = ACTIVE_SESSIONS.get(session_id)
-    friendly_id = getattr(session, "friendly_id", None) if session else session_id
-    wait_seconds = max(0.0, min(startup_timeout_ms, 10000) / 1000.0)
-    if wait_seconds:
-        await asyncio.sleep(wait_seconds)
+    global _ACTIVE_PROBE_SESSION_ID
+    _ACTIVE_PROBE_SESSION_ID = session_id
 
-    initial_output = _clean_session_output(get_session_output(session_id, clear=True))
-    return _json_status("success", session_id=friendly_id, initial_output=initial_output)
+    initial_output, _ = await _collect_probe_output(session_id, startup_timeout_ms)
+    return _json_status("success", initial_output=initial_output)
 
 
-@function_tool(name_override="probe_send")
-async def probe_send(
-    session_id: str,
-    data: str,
+@function_tool(name_override="probe_interact")
+async def probe_interact(
+    data: str | None = None,
     encoding: str = "text",
     append_newline: bool = False,
+    timeout_ms: int = 1000,
 ) -> str:
-    """Send data to a running probe session."""
-    resolved_session_id = _resolve_session_id(session_id)
-    if not resolved_session_id or resolved_session_id not in ACTIVE_SESSIONS:
-        return _json_status("error", error=f"Probe session not found: {session_id}")
+    """Interact with the active probe session and return exact new output plus lifecycle state."""
+    session = _get_active_probe_session()
+    if session is None:
+        return _json_status("error", error="No active probe session. Call probe_start first.")
 
-    session = ACTIVE_SESSIONS[resolved_session_id]
-    if session.master is None:
-        return _json_status("error", error=f"Probe session has no writable PTY: {session_id}")
+    should_send = data is not None and data != ""
+    if should_send:
+        if session.master is None:
+            return _json_status("error", error="Active probe session has no writable PTY.")
+        if _get_probe_exit_code(session) is not None:
+            return _json_status("error", error="Active probe session is no longer running.")
+
+        try:
+            payload = _encode_probe_input(data, encoding)
+        except ValueError as exc:
+            return _json_status("error", error=str(exc))
+
+        if append_newline:
+            payload += b"\n"
+
+        try:
+            os.write(session.master, payload)
+        except OSError as exc:
+            return _json_status("error", error=f"Failed to write to active probe session: {exc}")
+
+        session.last_activity = time.time()
+
+    output, timed_out = await _collect_probe_output(session.session_id, timeout_ms)
+
+    refreshed_session = _get_active_probe_session()
+    if refreshed_session is None:
+        return _json_status("error", error="Active probe session disappeared during interaction.")
 
     try:
-        if encoding == "text":
-            payload = data.encode("utf-8")
-        elif encoding == "hex":
-            normalized = data.replace(" ", "").replace("\n", "")
-            payload = bytes.fromhex(normalized)
-        else:
-            return _json_status("error", error=f"Unsupported encoding: {encoding}")
-    except ValueError as exc:
-        return _json_status("error", error=f"Invalid {encoding} payload: {exc}")
+        exit_code = _get_probe_exit_code(refreshed_session)
+    except RuntimeError as exc:
+        return _json_status("error", error=str(exc))
 
-    if append_newline:
-        payload += b"\n"
-
-    bytes_sent = os.write(session.master, payload)
-    session.last_activity = time.time()
-    return _json_status("success", bytes_sent=bytes_sent)
-
-
-@function_tool(name_override="probe_recv")
-async def probe_recv(
-    session_id: str,
-    timeout_ms: int = 1000,
-    max_bytes: int = 8192,
-) -> str:
-    """Receive newly emitted output from a running probe session."""
-    resolved_session_id = _resolve_session_id(session_id)
-    if not resolved_session_id or resolved_session_id not in ACTIVE_SESSIONS:
-        return _json_status("error", error=f"Probe session not found: {session_id}")
-
-    deadline = time.time() + max(0.0, timeout_ms / 1000.0)
-    output = ""
-    while time.time() <= deadline:
-        output = get_session_output(resolved_session_id, clear=True)
-        if output:
-            break
-        await asyncio.sleep(0.05)
-
-    normalized = _clean_session_output(output)
-    if max_bytes > 0:
-        normalized = normalized[:max_bytes]
-    return _json_status("success", output=normalized)
-
-
-@function_tool(name_override="probe_stop")
-async def probe_stop(session_id: str) -> str:
-    """Terminate a running probe session."""
-    result = terminate_session(session_id)
-    if "not found" in result.lower():
-        return _json_status("error", error=result)
-    return _json_status("success")
+    return _json_status(
+        "success",
+        output=output,
+        alive=exit_code is None,
+        timed_out=timed_out,
+        exit_code=exit_code,
+        crash_signal=_derive_crash_signal(exit_code),
+    )
