@@ -18,6 +18,7 @@ from cai.agents.pwn_exploiter_agent import (
     pwn_exploiter_agent,
     validate_stage3_artifacts,
 )
+from cai.agents.pwn_exploiter_simple_agent import pwn_exploiter_simple_agent
 from cai.agents.readability_improver_agent import (
     ReadabilityImprovementReport,
     extract_readability_report_for_tool,
@@ -45,6 +46,7 @@ orchestrator_prompt = load_prompt_template("prompts/system_pwn_orchestrator.md")
 PWN_AGENT_DIRNAME = "pwn-agent"
 VULN_ANALYSIS_DIRNAME = "vuln-analysis"
 VULNERABILITY_REPORT_FILENAME = "vulnerability_report.json"
+VALID_STAGE3_IMPLS = {"full", "simple"}
 
 
 def _build_stage1_wrapper_output(
@@ -107,6 +109,18 @@ def _build_stage3_failure_result(
         consistency_verified=False,
     )
     return result.model_dump_json()
+
+
+def _select_stage3_agent() -> Agent[Any]:
+    impl = os.getenv("CAI_PWN_STAGE3_IMPL", "full").strip().lower() or "full"
+    if impl == "full":
+        return pwn_exploiter_agent
+    if impl == "simple":
+        return pwn_exploiter_simple_agent
+    raise ValueError(
+        "Invalid CAI_PWN_STAGE3_IMPL value "
+        f"'{impl}'. Expected one of: {', '.join(sorted(VALID_STAGE3_IMPLS))}."
+    )
 
 
 @function_tool(name_override="run_readability_stage")
@@ -188,8 +202,13 @@ async def run_exploit_stage(
     context: RunContextWrapper[Any], input: str
 ) -> str:
     """Run stage 3, validate its final schema, and verify required artifacts."""
+    try:
+        stage3_agent = _select_stage3_agent()
+    except ValueError as exc:
+        return _build_stage3_failure_result(summary=str(exc))
+
     run_result = await Runner.run(
-        starting_agent=pwn_exploiter_agent,
+        starting_agent=stage3_agent,
         input=input,
         context=context.context,
     )
