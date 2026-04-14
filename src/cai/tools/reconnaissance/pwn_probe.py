@@ -9,6 +9,7 @@ import shlex
 import signal
 import time
 from pathlib import Path
+from typing import Literal
 
 from cai.sdk.agents import function_tool
 from cai.tools.common import (
@@ -149,7 +150,7 @@ async def probe_start(
 @function_tool(name_override="probe_interact")
 async def probe_interact(
     data: str | None = None,
-    encoding: str = "text",
+    encoding: Literal["text", "hex"] = "text",
     append_newline: bool = False,
     timeout_ms: int = 1000,
 ) -> str:
