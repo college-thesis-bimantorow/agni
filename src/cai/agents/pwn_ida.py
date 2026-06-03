@@ -17,14 +17,26 @@ from cai.sdk.agents.mcp import (
 
 logger = logging.getLogger(__name__)
 
+LLM_HIDDEN_IDA_TOOL_PREFIXES = ("idalib_", "server_")
+LLM_HIDDEN_IDA_TOOLS = {"open_file", "idb_save"}
 
-class _AutoConnectMCPServerSse(MCPServerSse):
-    """SSE MCP server that auto-connects on first tool listing/call."""
+
+def _is_llm_hidden_ida_tool(name: str) -> bool:
+    return name in LLM_HIDDEN_IDA_TOOLS or name.startswith(LLM_HIDDEN_IDA_TOOL_PREFIXES)
+
+
+def filter_llm_visible_ida_tools(tools: list[Any]) -> list[Any]:
+    """Hide IDA session/DB management tools from the LLM-facing MCP tool list."""
+    return [tool for tool in tools if not _is_llm_hidden_ida_tool(getattr(tool, "name", ""))]
+
+
+class _AutoConnectIDAMCPServerMixin:
+    """IDA MCP server behavior shared by all supported transports."""
 
     async def list_tools(self):
         if not self.session:
             await self.connect()
-        return await super().list_tools()
+        return filter_llm_visible_ida_tools(await super().list_tools())
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None):
         if not self.session:
@@ -32,32 +44,18 @@ class _AutoConnectMCPServerSse(MCPServerSse):
         return await super().call_tool(tool_name, arguments)
 
 
-class _AutoConnectMCPServerStreamableHttp(MCPServerStreamableHttp):
-    """Streamable HTTP MCP server that auto-connects on first tool listing/call."""
-
-    async def list_tools(self):
-        if not self.session:
-            await self.connect()
-        return await super().list_tools()
-
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None):
-        if not self.session:
-            await self.connect()
-        return await super().call_tool(tool_name, arguments)
+class _AutoConnectMCPServerSse(_AutoConnectIDAMCPServerMixin, MCPServerSse):
+    """SSE MCP server that auto-connects and hides management tools from agents."""
 
 
-class _AutoConnectMCPServerStdio(MCPServerStdio):
-    """STDIO MCP server that auto-connects on first tool listing/call."""
+class _AutoConnectMCPServerStreamableHttp(
+    _AutoConnectIDAMCPServerMixin, MCPServerStreamableHttp
+):
+    """Streamable HTTP MCP server that auto-connects and hides management tools from agents."""
 
-    async def list_tools(self):
-        if not self.session:
-            await self.connect()
-        return await super().list_tools()
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None):
-        if not self.session:
-            await self.connect()
-        return await super().call_tool(tool_name, arguments)
+class _AutoConnectMCPServerStdio(_AutoConnectIDAMCPServerMixin, MCPServerStdio):
+    """STDIO MCP server that auto-connects and hides management tools from agents."""
 
 
 def _load_headers(headers_json_env_var: str) -> dict[str, str] | None:

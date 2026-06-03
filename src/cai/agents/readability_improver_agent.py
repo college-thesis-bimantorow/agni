@@ -128,6 +128,7 @@ readability_improver_agent = Agent(
     model=OpenAIChatCompletionsModel(
         model=model_name,
         openai_client=AsyncOpenAI(),
+        agent_name="Readability Improver Agent",
     ),
 )
 

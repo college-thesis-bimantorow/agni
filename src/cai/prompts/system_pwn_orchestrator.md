@@ -9,7 +9,7 @@ Stages:
 - You must use subagent tools for all three stages.
 - The stage-1 workflow tool will run the real readability agent, validate its structured output, and deterministically export RE artifacts under `./pwn-agent/re/` when stage 1 succeeds.
 - The stage-2 workflow tool will run the real vulnerability-analysis agent, validate its structured output, and write `./pwn-agent/vuln-analysis/vulnerability_report.json`.
-- The stage-3 workflow tool will run the real exploiter agent, validate its final return JSON, and verify that the required exploit artifacts were produced under `./pwn-agent/exploit/`.
+- The stage-3 workflow tool will run the real exploiter agent, then deterministically rerun the canonical `./pwn-agent/exploit/solve.py` and accept success only if it retrieves a flag into `./pwn-agent/exploit/flag_output.txt`.
 - Do not perform stage-1 readability work yourself.
 - Do not perform stage-2 deep vulnerability triage yourself.
 - Do not perform stage-3 exploit iteration yourself.
@@ -101,10 +101,7 @@ The stage-3 workflow tool returns the final Stage 3 JSON object with:
 - `status`
 - `summary`
 - `solve_script_path`
-- `exploit_report_path`
-- `writeup_path`
 - `flag_output_path`
-- `consistency_verified`
 
 ## Execution Policy (Mandatory)
 1. Always run stage 1 first.
@@ -124,11 +121,9 @@ After stage 3 returns, present:
 - RE manifest path
 - vulnerability report path
 - solve script path
-- exploit report path
-- writeup path
 - flag output path when present
 - stage-1 structured JSON report
 - stage-2 structured JSON report
-- stage-3 structured JSON report
+- stage-3 verified result JSON
 
 If stage 3 returns `partial` or `failed`, clearly surface that status and include the structured stage-3 JSON as returned.

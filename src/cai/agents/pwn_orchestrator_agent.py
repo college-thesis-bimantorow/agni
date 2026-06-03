@@ -13,9 +13,10 @@ from openai import AsyncOpenAI
 
 from cai.agents.pwn_re_artifacts import export_re_artifacts
 from cai.agents.pwn_exploiter_agent import (
+    Stage3InputArtifacts,
     Stage3FinalResult,
-    extract_stage3_final_result_for_tool,
     pwn_exploiter_agent,
+    resolve_stage3_canonical_artifacts,
     validate_stage3_artifacts,
 )
 from cai.agents.pwn_exploiter_simple_agent import pwn_exploiter_simple_agent
@@ -36,6 +37,7 @@ from cai.sdk.agents import (
     Runner,
     function_tool,
 )
+from cai.sdk.agents.simple_agent_manager import AGENT_MANAGER
 from cai.util import create_system_prompt_renderer, load_prompt_template
 
 load_dotenv()
@@ -95,18 +97,13 @@ def _build_stage3_failure_result(
     *,
     summary: str,
     solve_script_path: Path | None = None,
-    exploit_report_path: Path | None = None,
-    writeup_path: Path | None = None,
     flag_output_path: Path | None = None,
 ) -> str:
     result = Stage3FinalResult(
         status="failed",
         summary=summary,
         solve_script_path=str(solve_script_path) if solve_script_path else "",
-        exploit_report_path=str(exploit_report_path) if exploit_report_path else "",
-        writeup_path=str(writeup_path) if writeup_path else "",
         flag_output_path=str(flag_output_path) if flag_output_path else None,
-        consistency_verified=False,
     )
     return result.model_dump_json()
 
@@ -123,11 +120,35 @@ def _select_stage3_agent() -> Agent[Any]:
     )
 
 
+def _reset_subagent_conversation_history(agent: Agent[Any]) -> None:
+    """Force a delegated pwn subagent to start with no prior model messages."""
+    model = getattr(agent, "model", None)
+    history_keys = {
+        getattr(agent, "name", None),
+        getattr(model, "agent_name", None),
+    }
+
+    for key in history_keys:
+        if key:
+            AGENT_MANAGER.clear_history(key)
+
+    message_history = getattr(model, "message_history", None)
+    if isinstance(message_history, list):
+        message_history.clear()
+
+    converter = getattr(model, "_converter", None)
+    for attr in ("recent_tool_calls", "tool_outputs"):
+        value = getattr(converter, attr, None)
+        if hasattr(value, "clear"):
+            value.clear()
+
+
 @function_tool(name_override="run_readability_stage")
 async def run_readability_stage(
     context: RunContextWrapper[Any], input: str
 ) -> str:
     """Run stage 1, validate its schema, and export RE artifacts on success."""
+    _reset_subagent_conversation_history(readability_improver_agent)
     run_result = await Runner.run(
         starting_agent=readability_improver_agent,
         input=input,
@@ -167,6 +188,7 @@ async def run_vulnerability_analysis_stage(
     context: RunContextWrapper[Any], input: str
 ) -> str:
     """Run stage 2, validate its schema, and export the final vulnerability report."""
+    _reset_subagent_conversation_history(vulnerability_attack_chain_agent)
     run_result = await Runner.run(
         starting_agent=vulnerability_attack_chain_agent,
         input=input,
@@ -201,37 +223,41 @@ async def run_vulnerability_analysis_stage(
 async def run_exploit_stage(
     context: RunContextWrapper[Any], input: str
 ) -> str:
-    """Run stage 3, validate its final schema, and verify required artifacts."""
+    """Run stage 3 and verify the canonical solve.py retrieves a flag."""
+    try:
+        stage3_input = Stage3InputArtifacts.model_validate_json(input)
+        canonical_artifacts = resolve_stage3_canonical_artifacts(stage3_input.manifest_path)
+    except Exception as exc:
+        return _build_stage3_failure_result(
+            summary=f"Invalid Stage 3 input or manifest: {exc}",
+        )
+
     try:
         stage3_agent = _select_stage3_agent()
     except ValueError as exc:
-        return _build_stage3_failure_result(summary=str(exc))
-
-    run_result = await Runner.run(
-        starting_agent=stage3_agent,
-        input=input,
-        context=context.context,
-    )
-
-    stage3_json = await extract_stage3_final_result_for_tool(run_result)
-    result = Stage3FinalResult.model_validate_json(stage3_json)
-
-    try:
-        validate_stage3_artifacts(result)
-    except Exception as exc:  # pragma: no cover - defensive fallback
-        logger.exception("Stage-3 wrapper failed during artifact validation.")
-        solve_path = Path(result.solve_script_path) if result.solve_script_path else None
-        report_path = Path(result.exploit_report_path) if result.exploit_report_path else None
-        writeup_path = Path(result.writeup_path) if result.writeup_path else None
-        flag_path = Path(result.flag_output_path) if result.flag_output_path else None
         return _build_stage3_failure_result(
-            summary=f"Stage 3 artifact validation failed: {exc}",
-            solve_script_path=solve_path,
-            exploit_report_path=report_path,
-            writeup_path=writeup_path,
-            flag_output_path=flag_path,
+            summary=str(exc),
+            solve_script_path=Path(canonical_artifacts.solve_script_path),
         )
 
+    runner_error: str | None = None
+    try:
+        _reset_subagent_conversation_history(stage3_agent)
+        await Runner.run(
+            starting_agent=stage3_agent,
+            input=input,
+            context=context.context,
+        )
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        runner_error = str(exc)
+        logger.exception("Stage-3 subagent failed before wrapper verification.")
+
+    result = validate_stage3_artifacts(canonical_artifacts)
+    if result.status == "success":
+        return result.model_dump_json()
+
+    if runner_error:
+        result.summary = f"Stage 3 subagent failed: {runner_error}. {result.summary}"
     return result.model_dump_json()
 
 
@@ -250,5 +276,6 @@ pwn_orchestrator_agent = Agent(
     model=OpenAIChatCompletionsModel(
         model=model_name,
         openai_client=AsyncOpenAI(),
+        agent_name="Pwn Orchestrator Agent",
     ),
 )
