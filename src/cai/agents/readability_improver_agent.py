@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
-from cai.sdk.agents import Agent, OpenAIChatCompletionsModel, RunResult, function_tool
+from cai.sdk.agents import Agent, ModelSettings, OpenAIChatCompletionsModel, RunResult, function_tool
 from cai.agents.pwn_ida import create_ida_mcp_server
 from cai.agents.pwn_re_artifacts import validate_re_stage_output
 from cai.util import create_system_prompt_renderer, load_prompt_template
@@ -103,6 +103,7 @@ async def validate_re_stage_output_tool(candidate_report_json: str) -> str:
 
 load_dotenv()
 model_name = os.getenv("CAI_MODEL", "alias1")
+model_settings = ModelSettings(temperature=0, top_p=1)
 ida_mcp_server = create_ida_mcp_server()
 mcp_servers = [ida_mcp_server] if ida_mcp_server else []
 
@@ -118,6 +119,7 @@ readability_improver_agent = Agent(
         "in IDA and returns a strict structured report."
     ),
     instructions=create_system_prompt_renderer(readability_improver_prompt),
+    model_settings=model_settings,
     tools=[
         generic_linux_command,
         execute_code,

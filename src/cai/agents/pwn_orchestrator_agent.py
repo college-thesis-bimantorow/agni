@@ -32,6 +32,7 @@ from cai.agents.vulnerability_attack_chain_agent import (
 )
 from cai.sdk.agents import (
     Agent,
+    ModelSettings,
     OpenAIChatCompletionsModel,
     RunContextWrapper,
     Runner,
@@ -49,6 +50,7 @@ PWN_AGENT_DIRNAME = "pwn-agent"
 VULN_ANALYSIS_DIRNAME = "vuln-analysis"
 VULNERABILITY_REPORT_FILENAME = "vulnerability_report.json"
 VALID_STAGE3_IMPLS = {"full", "simple"}
+PWN_MODEL_SETTINGS = ModelSettings(temperature=0, top_p=1)
 
 
 def _build_stage1_wrapper_output(
@@ -268,6 +270,7 @@ pwn_orchestrator_agent = Agent(
         "then vulnerability analysis, then stage-3 exploitation via specialized subagent tools."
     ),
     instructions=create_system_prompt_renderer(orchestrator_prompt),
+    model_settings=PWN_MODEL_SETTINGS,
     tools=[
         run_readability_stage,
         run_vulnerability_analysis_stage,
