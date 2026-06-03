@@ -3,10 +3,12 @@ from __future__ import annotations
 import abc
 import asyncio
 import warnings
-from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal
 
+import httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp import ClientSession, StdioServerParameters, Tool as MCPTool, stdio_client
 from mcp.client.sse import sse_client
@@ -16,6 +18,16 @@ from typing_extensions import NotRequired, TypedDict
 from ..exceptions import UserError
 from ..logger import logger
 import warnings
+
+try:
+    from mcp.client.streamable_http import streamable_http_client
+except ImportError:  # pragma: no cover - depends on installed mcp package version
+    streamable_http_client = None
+
+try:
+    from mcp.client.streamable_http import streamablehttp_client
+except ImportError:  # pragma: no cover - depends on installed mcp package version
+    streamablehttp_client = None
 
 
 class MCPServer(abc.ABC):
@@ -388,4 +400,119 @@ class MCPServerSse(_MCPServerWithClientSession):
                         self.session = None
             except Exception:
                 # Silently ignore all errors for SSE cleanup
+                pass
+
+
+class MCPServerStreamableHttpParams(TypedDict):
+    """Mirrors the params for `mcp.client.streamable_http` clients."""
+
+    url: str
+    """The URL of the server."""
+
+    headers: NotRequired[dict[str, str]]
+    """The headers to send to the server."""
+
+    timeout: NotRequired[float]
+    """The timeout for HTTP operations. Defaults to 30 seconds."""
+
+    sse_read_timeout: NotRequired[float]
+    """The read timeout for streaming responses. Defaults to 5 minutes."""
+
+    terminate_on_close: NotRequired[bool]
+    """Whether to terminate the MCP HTTP session when closing. Defaults to True."""
+
+
+class MCPServerStreamableHttp(_MCPServerWithClientSession):
+    """MCP server implementation that uses the Streamable HTTP transport."""
+
+    def __init__(
+        self,
+        params: MCPServerStreamableHttpParams,
+        cache_tools_list: bool = False,
+        name: str | None = None,
+    ):
+        """Create a new MCP server based on the Streamable HTTP transport."""
+        super().__init__(cache_tools_list)
+
+        self.params = params
+        self._name = name or f"streamable-http: {self.params['url']}"
+
+    def create_streams(
+        self,
+    ) -> AbstractAsyncContextManager[
+        tuple[
+            MemoryObjectReceiveStream[JSONRPCMessage | Exception],
+            MemoryObjectSendStream[JSONRPCMessage],
+        ]
+    ]:
+        """Create the streams for the server."""
+        if streamable_http_client is None and streamablehttp_client is None:
+            raise UserError(
+                "Streamable HTTP MCP transport requires the `mcp.client.streamable_http` "
+                "module. Install mcp>=1.8.0 to use MCPServerStreamableHttp."
+            )
+        return self._create_streams()
+
+    @asynccontextmanager
+    async def _create_streams(
+        self,
+    ) -> AsyncIterator[
+        tuple[
+            MemoryObjectReceiveStream[JSONRPCMessage | Exception],
+            MemoryObjectSendStream[JSONRPCMessage],
+        ]
+    ]:
+        url = self.params["url"]
+        terminate_on_close = self.params.get("terminate_on_close", True)
+
+        if streamable_http_client is not None:
+            timeout = self.params.get("timeout", 30)
+            sse_read_timeout = self.params.get("sse_read_timeout", 60 * 5)
+            async with httpx.AsyncClient(
+                headers=self.params.get("headers"),
+                timeout=httpx.Timeout(timeout, read=sse_read_timeout),
+            ) as http_client:
+                async with streamable_http_client(
+                    url,
+                    http_client=http_client,
+                    terminate_on_close=terminate_on_close,
+                ) as streams:
+                    read, write, _ = streams
+                    yield read, write
+        else:
+            timeout = timedelta(seconds=self.params.get("timeout", 30))
+            sse_read_timeout = timedelta(seconds=self.params.get("sse_read_timeout", 60 * 5))
+            async with streamablehttp_client(
+                url,
+                headers=self.params.get("headers"),
+                timeout=timeout,
+                sse_read_timeout=sse_read_timeout,
+                terminate_on_close=terminate_on_close,
+            ) as streams:
+                read, write, _ = streams
+                yield read, write
+
+    @property
+    def name(self) -> str:
+        """A readable name for the server."""
+        return self._name
+
+    async def cleanup(self):
+        """Cleanup the Streamable HTTP server with special handling for async generators."""
+        async with self._cleanup_lock:
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    warnings.filterwarnings("ignore", message=".*asynchronous generator.*")
+                    warnings.filterwarnings("ignore", message=".*was never awaited.*")
+
+                    try:
+                        await asyncio.wait_for(self.exit_stack.aclose(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    except Exception:
+                        pass
+                    finally:
+                        self.session = None
+            except Exception:
                 pass

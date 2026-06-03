@@ -8,13 +8,32 @@ import os
 import shlex
 from typing import Any
 
-from cai.sdk.agents.mcp import MCPServer, MCPServerSse, MCPServerStdio
+from cai.sdk.agents.mcp import (
+    MCPServer,
+    MCPServerSse,
+    MCPServerStdio,
+    MCPServerStreamableHttp,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class _AutoConnectMCPServerSse(MCPServerSse):
     """SSE MCP server that auto-connects on first tool listing/call."""
+
+    async def list_tools(self):
+        if not self.session:
+            await self.connect()
+        return await super().list_tools()
+
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None):
+        if not self.session:
+            await self.connect()
+        return await super().call_tool(tool_name, arguments)
+
+
+class _AutoConnectMCPServerStreamableHttp(MCPServerStreamableHttp):
+    """Streamable HTTP MCP server that auto-connects on first tool listing/call."""
 
     async def list_tools(self):
         if not self.session:
@@ -41,33 +60,51 @@ class _AutoConnectMCPServerStdio(MCPServerStdio):
         return await super().call_tool(tool_name, arguments)
 
 
+def _load_headers(headers_json_env_var: str) -> dict[str, str] | None:
+    headers_json = os.getenv(headers_json_env_var, "").strip()
+    if not headers_json:
+        return None
+
+    try:
+        parsed_headers = json.loads(headers_json)
+    except json.JSONDecodeError as exc:
+        logger.warning(
+            "Invalid JSON in %s; ignoring headers. Error: %s",
+            headers_json_env_var,
+            exc,
+        )
+        return None
+
+    if isinstance(parsed_headers, dict):
+        return {str(k): str(v) for k, v in parsed_headers.items()}
+
+    logger.warning("%s is not a JSON object; ignoring headers.", headers_json_env_var)
+    return None
+
+
 def create_ida_mcp_server() -> MCPServer | None:
     """Create an IDA MCP server from env vars, or return None if not configured."""
+    streamable_http_url = os.getenv("CAI_IDA_MCP_STREAMABLE_HTTP_URL", "").strip()
+    if not streamable_http_url:
+        streamable_http_url = os.getenv("CAI_IDA_MCP_HTTP_URL", "").strip()
+    if streamable_http_url:
+        return _AutoConnectMCPServerStreamableHttp(
+            name="ida-pro-mcp-auto",
+            cache_tools_list=True,
+            params={
+                "url": streamable_http_url,
+                "headers": _load_headers("CAI_IDA_MCP_STREAMABLE_HTTP_HEADERS_JSON"),
+            },
+        )
+
     sse_url = os.getenv("CAI_IDA_MCP_SSE_URL", "").strip()
     if sse_url:
-        headers_json = os.getenv("CAI_IDA_MCP_SSE_HEADERS_JSON", "").strip()
-        headers = None
-        if headers_json:
-            try:
-                parsed_headers = json.loads(headers_json)
-                if isinstance(parsed_headers, dict):
-                    headers = {str(k): str(v) for k, v in parsed_headers.items()}
-                else:
-                    logger.warning(
-                        "CAI_IDA_MCP_SSE_HEADERS_JSON is not a JSON object; ignoring headers."
-                    )
-            except json.JSONDecodeError as exc:
-                logger.warning(
-                    "Invalid JSON in CAI_IDA_MCP_SSE_HEADERS_JSON; ignoring headers. Error: %s",
-                    exc,
-                )
-
         return _AutoConnectMCPServerSse(
             name="ida-pro-mcp-auto",
             cache_tools_list=True,
             params={
                 "url": sse_url,
-                "headers": headers,
+                "headers": _load_headers("CAI_IDA_MCP_SSE_HEADERS_JSON"),
             },
         )
 
