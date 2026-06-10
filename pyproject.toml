@@ -118,7 +118,7 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/cai", "tools"]
+packages = ["src/cai"]
 exclude = [
     ".trunk/",
     ".git/",
@@ -146,8 +146,6 @@ exclude = [
 
 [tool.hatch.build.targets.wheel.sources]
 "src" = ""
-# Note: tools/cut_the_rope is excluded in the exclude list above
-"tools" = "tools"
 
 [tool.hatch.build.targets.sdist]
 exclude = [
@@ -237,6 +235,3 @@ format-command = "ruff format --stdin-filename {filename}"
 
 [project.scripts]
 cai = "cai.cli:main"
-cai-replay = "tools.replay:main"
-cai-asciinema = "tools.asciinema:main"
-cai-gif = "tools.gif:main"
