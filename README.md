@@ -1,4 +1,4 @@
-# Pwn Agent — Automated Binary Exploitation Pipeline
+# Agni: Automated Binary Exploitation Pipeline
 
 A multi-agent pipeline for automated **pwn / binary-exploitation** CTF challenges,
 built on top of the [CAI (Cybersecurity AI)](https://github.com/aliasrobotics/CAI)
@@ -24,12 +24,12 @@ deterministic artifacts before the next stage runs.
 ## Repository layout
 
 **Pwn agent (this work):**
-- `src/cai/agents/pwn_orchestrator_agent.py` — pipeline entrypoint
+- `src/cai/agents/pwn_orchestrator_agent.py` -> pipeline entrypoint
 - `src/cai/agents/pwn_exploiter_agent.py`, `pwn_exploiter_simple_agent.py`
 - `src/cai/agents/readability_improver_agent.py`, `vulnerability_attack_chain_agent.py`
-- `src/cai/agents/pwn_re_artifacts.py`, `pwn_gdb.py`, `pwn_ida.py` — MCP helpers / RE export
-- `src/cai/prompts/system_pwn_*.md` — agent system prompts
-- `src/cai/tools/reconnaissance/pwn_exploit.py`, `pwn_probe.py` — pwn tools
+- `src/cai/agents/pwn_re_artifacts.py`, `pwn_gdb.py`, `pwn_ida.py` -> MCP helpers / RE export
+- `src/cai/prompts/system_pwn_*.md` -> agent system prompts
+- `src/cai/tools/reconnaissance/pwn_exploit.py`, `pwn_probe.py` -> pwn tools
 
 **CAI framework (dependency, retained to run the agent):**
 `src/cai/sdk/` (agent engine + MCP client), `src/cai/repl/` (CLI/REPL),
@@ -42,8 +42,8 @@ default `one_tool`/`guardrails`/`flag_discriminator` agents).
 - Python ≥ 3.10 (the MCP client requires 3.10+)
 - An LLM provider key (e.g. `OPENAI_API_KEY`)
 - **External MCP servers (not included in this repo):**
-  - **IDA MCP** — for stage 1 reverse engineering
-  - **GDB MCP** — for stage 3 dynamic exploitation
+  - **IDA MCP** ([mrexodia/ida-pro-mcp](https://github.com/mrexodia/ida-pro-mcp)) -> for stage 1 reverse engineering
+  - **GDB MCP** ([Ipiano/gdb-mcp](https://github.com/Ipiano/gdb-mcp)) -> for stage 3 dynamic exploitation
 
 ## Setup
 
@@ -69,7 +69,7 @@ CAI_AGENT_TYPE="pwn_orchestrator_agent" CAI_MODEL="alias1" cai
 |----------|---------|
 | `CAI_AGENT_TYPE` | Set to `pwn_orchestrator_agent` to start the pipeline. |
 | `CAI_MODEL` | Model alias used by all agents (default `alias1`). |
-| `CAI_PWN_STAGE3_IMPL` | `full` (default) or `simple` — selects the stage-3 exploiter. |
+| `CAI_PWN_STAGE3_IMPL` | `full` (default) or `simple`, selects the stage-3 exploiter. |
 | `CAI_GDB_MCP_SSE_URL` / `CAI_GDB_MCP_STDIO_COMMAND` / `CAI_GDB_MCP_SERVER_DIR` | GDB MCP server connection (see `src/cai/agents/pwn_gdb.py`). |
 | `CAI_IDA_MCP_SSE_URL` / `CAI_IDA_MCP_STDIO_COMMAND` / `CAI_IDA_MCP_HTTP_URL` | IDA MCP server connection (see `src/cai/agents/pwn_ida.py`). |
 
